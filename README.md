@@ -4,7 +4,7 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 1 (thin end-to-end slice: upload CSV, train, predict). See `docs/architecture-spikes-report.md` for the
+> Status: Phase 2 (training runs as background jobs on a Postgres queue). See `docs/architecture-spikes-report.md` for the
 > evidence behind the architecture decisions.
 
 ## Quick start
@@ -17,15 +17,29 @@ docker compose up -d            # Postgres (add --profile tools for pgAdmin on :
 pytest
 ```
 
-## Run the Phase 1 demo
+## Run the demo
 
 ```bash
 pip install -e ".[dev,ui]"
-uvicorn studio.api.main:create_app --factory --port 8000     # API, docs at /docs
+docker compose up -d --wait                                   # Postgres
+python -c "from studio import db; from studio.config import get_settings; db.upgrade(get_settings().database_url)"
+uvicorn studio.api.main:create_app --factory --port 8000      # API, docs at /docs
+python -m studio.worker                                       # worker (run several if you like)
 streamlit run src/studio/ui/app.py                            # UI on :8501
 ```
 
-Upload a CSV, pick the target column and problem type, train, then predict.
+Upload a CSV, pick the target column and problem type, train (a worker picks the job
+up; the UI shows progress), then predict. Try `kill -9` on the worker mid-training and
+start another: the job is recovered and finishes once.
+
+## How jobs work
+
+`POST /models/train` returns `202` with a `job_id`. A worker claims the job with
+`SELECT ... FOR UPDATE SKIP LOCKED`, runs training in a **child process**, and keeps a
+heartbeat. If the worker dies, a sweeper requeues the job. Completion is compare-and-set
+on the attempt number, and each attempt writes to its own folder, so a slow or retried
+attempt can never overwrite the winner. Poll `GET /jobs/{id}`; cancel with
+`POST /jobs/{id}/cancel`.
 
 ## Layout
 
