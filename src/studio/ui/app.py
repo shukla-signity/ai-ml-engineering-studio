@@ -1,0 +1,66 @@
+"""Phase 1 Streamlit UI: upload CSV -> train -> predict. Run with:
+
+streamlit run src/studio/ui/app.py
+"""
+
+import os
+
+import httpx
+import streamlit as st
+
+API = os.environ.get("STUDIO_API_URL", "http://localhost:8000")
+
+st.set_page_config(page_title="AI/ML Engineering Studio", layout="centered")
+st.title("AI/ML Engineering Studio")
+
+
+def call(method: str, path: str, **kw):
+    try:
+        r = httpx.request(method, f"{API}{path}", timeout=120, **kw)
+    except httpx.HTTPError as exc:
+        st.error(f"Cannot reach the API at {API}: {exc}")
+        st.stop()
+    if r.status_code >= 400:
+        st.error(r.json().get("detail", r.text))
+        st.stop()
+    return r.json()
+
+
+st.header("1. Upload a CSV")
+up = st.file_uploader("Dataset", type="csv")
+if up and st.button("Upload"):
+    st.session_state["dataset"] = call(
+        "POST", "/datasets", files={"file": (up.name, up.getvalue(), "text/csv")}
+    )
+    st.session_state.pop("model", None)
+
+ds = st.session_state.get("dataset")
+if ds:
+    st.caption(f"{ds['rows']} rows, {len(ds['columns'])} columns")
+    st.dataframe(ds["columns"], hide_index=True)
+
+    st.header("2. Train")
+    names = [c["name"] for c in ds["columns"]]
+    target = st.selectbox("What do you want to predict (target column)?", names)
+    task = st.radio("Problem type", ["classification", "regression"], horizontal=True)
+    if st.button("Train model"):
+        st.session_state["model"] = call(
+            "POST",
+            "/models/train",
+            json={"dataset_id": ds["dataset_id"], "target": target, "task": task},
+        )
+
+model = st.session_state.get("model")
+if model:
+    st.success(f"Model {model['model_id'][:8]} trained")
+    st.json(model["metrics"])
+
+    st.header("3. Predict")
+    values = {}
+    for col in model["numeric_features"]:
+        values[col] = st.number_input(col, value=0.0)
+    for col in model["categorical_features"]:
+        values[col] = st.text_input(col)
+    if st.button("Predict"):
+        out = call("POST", f"/models/{model['model_id']}/predict", json={"rows": [values]})
+        st.metric(f"Predicted {model['target']}", str(out["predictions"][0]))
