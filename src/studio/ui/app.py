@@ -4,6 +4,7 @@ streamlit run src/studio/ui/app.py
 """
 
 import os
+import time
 
 import httpx
 import streamlit as st
@@ -44,11 +45,26 @@ if ds:
     target = st.selectbox("What do you want to predict (target column)?", names)
     task = st.radio("Problem type", ["classification", "regression"], horizontal=True)
     if st.button("Train model"):
-        st.session_state["model"] = call(
+        started = call(
             "POST",
             "/models/train",
             json={"dataset_id": ds["dataset_id"], "target": target, "task": task},
         )
+        bar, note = st.progress(0), st.empty()
+        while True:  # training runs in a worker process; poll until it finishes
+            job = call("GET", f"/jobs/{started['job_id']}")
+            bar.progress(min(job["progress"], 100) / 100)
+            note.caption(
+                f"job {job['job_id']}: {job['status']} (attempt {job['attempts']}/"
+                f"{job['max_attempts']}) {job['message'] or ''}"
+            )
+            if job["status"] == "done":
+                st.session_state["model"] = call("GET", f"/models/{started['model_id']}")
+                break
+            if job["status"] in ("failed", "cancelled"):
+                st.error(job["error"] or f"job {job['status']}")
+                st.stop()
+            time.sleep(1)
 
 model = st.session_state.get("model")
 if model:

@@ -18,22 +18,42 @@ class InvalidIdError(ValueError):
     pass
 
 
+def attempt_key(job_id: int, attempt: int) -> str:
+    return f"jobs/{int(job_id)}/attempt-{int(attempt)}"
+
+
 class LocalStore:
     def __init__(self, root: str | Path):
         self.root = Path(root)
-        for kind in ("datasets", "models"):
+        for kind in ("datasets", "models", "jobs"):
             (self.root / kind).mkdir(parents=True, exist_ok=True)
 
     @staticmethod
     def new_id() -> str:
         return uuid.uuid4().hex
 
+    @staticmethod
+    def check_id(item_id: str) -> str:
+        if not _ID.fullmatch(item_id):
+            raise InvalidIdError("invalid id")
+        return item_id
+
     def path(self, kind: str, item_id: str, name: str) -> Path:
         if kind not in ("datasets", "models"):
             raise InvalidIdError(f"unknown kind: {kind}")
-        if not _ID.fullmatch(item_id):
-            raise InvalidIdError("invalid id")
-        return self.root / kind / item_id / name
+        return self.root / kind / self.check_id(item_id) / name
+
+    def attempt_dir(self, job_id: int, attempt: int) -> Path:
+        """Attempt-scoped output location: a late or retried attempt can never
+        overwrite the output of the attempt that won."""
+        return self.root / attempt_key(job_id, attempt)
+
+    def resolve_output(self, output_key: str) -> Path:
+        """Turn a DB-recorded output key into a path, refusing anything outside the root."""
+        p = (self.root / output_key).resolve()
+        if not p.is_relative_to(self.root.resolve()):
+            raise InvalidIdError("output key escapes storage root")
+        return p
 
     def write_bytes(self, kind: str, item_id: str, name: str, data: bytes) -> Path:
         p = self.path(kind, item_id, name)
