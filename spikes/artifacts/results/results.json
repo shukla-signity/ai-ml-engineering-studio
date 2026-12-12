@@ -1,0 +1,87 @@
+[
+  [
+    "T1a_sklearn_train_save",
+    "PASS",
+    "accuracy=0.8650, sha256=7f942ff7db93..."
+  ],
+  [
+    "T1b_xgboost_train_save",
+    "PASS",
+    "sha256=2bd9fb3afac1..."
+  ],
+  [
+    "T2_valid_load",
+    "PASS",
+    "predictions shape=(3,)"
+  ],
+  [
+    "T3_tampered_artifact",
+    "PASS",
+    "correctly rejected: artifact hash mismatch: actual=f4da0a90a9d9694d manifest=7f942ff7db93e8c1"
+  ],
+  [
+    "T4_tampered_sig",
+    "PASS",
+    "bad signature rejected: InvalidSignature"
+  ],
+  [
+    "T5_wrong_tenant",
+    "PASS",
+    "correctly rejected: tenant mismatch: manifest=tenant-a db=tenant-B"
+  ],
+  [
+    "T6_manifest_substitution",
+    "PASS",
+    "signature verification caught manifest change"
+  ],
+  [
+    "T7_db_pointer_manipulation",
+    "PASS",
+    "signature check caught manifest change"
+  ],
+  [
+    "T8_replay_older_artifact",
+    "PASS",
+    "version mismatch caught: version mismatch: manifest=1 db=3"
+  ],
+  [
+    "T9a_old_key_still_verifies_v1",
+    "PASS",
+    "key-v1 still verifies model-1/v1"
+  ],
+  [
+    "T9b_new_key_verifies_v2",
+    "PASS",
+    "key-v2 verifies model-1/v2"
+  ],
+  [
+    "T9c_cross_key_rejected",
+    "PASS",
+    "v1 sig rejected by key-v2 (correct)"
+  ],
+  [
+    "T10_cache_key_isolation",
+    "PASS",
+    "keys are distinct: 'model_cache:tenant-a:model-1:1' vs 'model_cache:tenant-b:model-1:1'"
+  ],
+  [
+    "T11_path_traversal",
+    "PASS",
+    "correctly blocked key: '../../../etc/passwd'"
+  ],
+  [
+    "T11_path_traversal",
+    "PASS",
+    "correctly blocked key: 'tenants/tenant-b/../tenant-a/secrets'"
+  ],
+  [
+    "T11_path_traversal",
+    "PASS",
+    "correctly blocked key: '/absolute/path'"
+  ],
+  [
+    "T11_path_traversal",
+    "PASS",
+    "correctly blocked key: 'tenants/tenant-a/../../tenant-b/model.joblib'"
+  ]
+]

@@ -1,0 +1,117 @@
+[
+  [
+    "T1a_create_bucket",
+    "FAIL",
+    "An error occurred (BucketAlreadyOwnedByYou) when calling the CreateBucket operation: Bucket already owned by you"
+  ],
+  [
+    "T2a_gen_presigned_put",
+    "PASS",
+    "URL length=316"
+  ],
+  [
+    "T2b_presigned_put_upload",
+    "PASS",
+    "HTTP 200/204 on presigned PUT"
+  ],
+  [
+    "T2c_presigned_get_download",
+    "PASS",
+    "SHA-256 matches: 3f76b0e36f4205f1..."
+  ],
+  [
+    "T2d_tampered_url",
+    "PASS",
+    "tampered URL rejected: HTTPError"
+  ],
+  [
+    "T2e_expired_url",
+    "PASS",
+    "expired URL rejected: HTTPError"
+  ],
+  [
+    "T3a_create_multipart",
+    "PASS",
+    "UploadId=b586e2a8..."
+  ],
+  [
+    "T3b_upload_parts",
+    "PASS",
+    "13 parts uploaded"
+  ],
+  [
+    "T3c_complete_multipart",
+    "PASS",
+    ""
+  ],
+  [
+    "T3d_download_verify",
+    "PASS",
+    "SHA-256 matches: 6a065751e4c52d6b..."
+  ],
+  [
+    "T3e_etag_note",
+    "PASS",
+    "ETag is a compound hash (not content SHA-256): \"c5635a09b255e75a875ba729090920a0-13\" \u2014 application MUST maintain its own hash"
+  ],
+  [
+    "T3f_ranged_get",
+    "PASS",
+    "first 1024 bytes match"
+  ],
+  [
+    "T4a_cross_bucket_isolation",
+    "PASS",
+    "correctly rejected: NoSuchKey"
+  ],
+  [
+    "T4b_prefix_restriction",
+    "NOT TESTED",
+    "Garage has no per-key prefix grants. Backend must enforce tenants/{tenant_id}/ path prefix. Keys cannot be scoped to a prefix within a bucket."
+  ],
+  [
+    "T5_put_bucket_policy",
+    "PASS",
+    "correctly rejected: NotImplemented"
+  ],
+  [
+    "T5_get_bucket_policy",
+    "PASS",
+    "correctly rejected: NotImplemented"
+  ],
+  [
+    "T5_put_bucket_versioning",
+    "PASS",
+    "correctly rejected: NotImplemented"
+  ],
+  [
+    "T5_put_object_lock_configuration",
+    "PASS",
+    "correctly rejected: NotImplemented"
+  ],
+  [
+    "T6a_metadata_snapshot",
+    "PASS",
+    "\u001b[2m2026-12-07T08:10:22.242008Z\u001b[0m \u001b[32m INFO\u001b[0m \u001b[2mgarage_net::netapp\u001b[0m\u001b[2m:\u001b[0m Connected to 127.0.0.1:3901, nego"
+  ],
+  [
+    "T6b_copy_meta",
+    "PASS",
+    "copied to /home/signity/ai-ml-engineering-studio/spikes/garage/results/garage-backup/meta"
+  ],
+  [
+    "T6b_copy_data",
+    "PASS",
+    "copied to /home/signity/ai-ml-engineering-studio/spikes/garage/results/garage-backup/data"
+  ],
+  [
+    "T6c_restore_container",
+    "PASS",
+    ""
+  ],
+  [
+    "T6d_restore_verify",
+    "PASS",
+    "SHA-256 matches: 0f06027fcef27c02..."
+  ]
+]
