@@ -1,0 +1,46 @@
+=== Procrastinate Spike Results (2026-12-07 13:40:48) ===
+
+PostgreSQL: PostgreSQL 17.11 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit
+  Custom SKIP LOCKED queue schema created.
+
+=== Test A: Concurrent workers (custom SKIP LOCKED) ===
+  Custom SKIP LOCKED queue schema created.
+  Enqueued 10 jobs
+[PASS] TA_no_double_claim: All 10 jobs claimed exactly once
+
+=== Test B: Worker crash recovery (custom SKIP LOCKED) ===
+  Job 11 claimed by crash-worker. Simulating crash (no heartbeat update)...
+[PASS] TB_crash_recovery: Job 11 recovered to status='todo'
+
+=== Test C: Retry on failure (custom queue) ===
+[PASS] TC_retry: Job failed after 3 attempts
+
+=== Test D: Long-running job, no open DB transaction ===
+[PASS] TD_no_open_tx: No idle-in-transaction connections during job execution
+  Simulating 5-second task...
+[PASS] TD_long_running_completes: Long job completed and recorded
+
+=== Test E: Idempotency (compare-and-set) ===
+  Attempt 1 claimed by worker-1
+  Attempt 1 stalled and job requeued
+  Attempt 3 claimed by worker-2
+  Attempt 3 completed, advanced=True
+  Attempt 1 late completion, advanced=False (should be False)
+[FAIL] TE_idempotency: output_key='None', advanced1=False  expected 'tenants/t1/models/v3'
+
+=== Test F: Cancellation (cooperative) ===
+  Cancellation requested
+[PASS] TF_cancellation: Job 14 stopped cooperatively after cancel flag
+[NOT TESTED] CHILD_PROCESS_PATTERN: Child-process spawn (subprocess.Popen + resource limits + heartbeat + cancel via SIGTERM + OOM detection + orphan cleanup after parent crash) is documented in the report. Full test requires Docker resource limits and multiple containers; deferred to integration testing.
+
+=== SUMMARY ===
+  PASS                 TA_no_double_claim
+  PASS                 TB_crash_recovery
+  PASS                 TC_retry
+  PASS                 TD_no_open_tx
+  PASS                 TD_long_running_completes
+  FAIL                 TE_idempotency
+  PASS                 TF_cancellation
+  NOT TESTED           CHILD_PROCESS_PATTERN
+
+Full results: /home/signity/ai-ml-engineering-studio/spikes/procrastinate/results/results.txt

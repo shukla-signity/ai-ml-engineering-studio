@@ -1,0 +1,81 @@
+=== Garage Spike Results (2026-12-07 13:40:13) ===
+
+Endpoint: http://localhost:3900
+Connected to Garage OK
+
+=== Setup: creating access keys and buckets ===
+Key list:
+error: Found argument '--yes' which wasn't expected, or isn't valid in this context
+
+USAGE:
+    garage key list
+
+For more information try --help
+
+=== Test 1: Basic CRUD ===
+[FAIL] T1a_create_bucket: An error occurred (BucketAlreadyOwnedByYou) when calling the CreateBucket operation: Bucket already owned by you
+
+=== Test 2: Presigned PUT and GET ===
+[PASS] T2a_gen_presigned_put: URL length=316
+[PASS] T2b_presigned_put_upload: HTTP 200/204 on presigned PUT
+[PASS] T2c_presigned_get_download: SHA-256 matches: 3f76b0e36f4205f1...
+[PASS] T2d_tampered_url: tampered URL rejected: HTTPError
+[PASS] T2e_expired_url: expired URL rejected: HTTPError
+
+=== Test 3: Multipart upload (100 MB) ===
+  Generating 100 MB random data...
+[PASS] T3a_create_multipart: UploadId=b586e2a8...
+[PASS] T3b_upload_parts: 13 parts uploaded
+[PASS] T3c_complete_multipart: 
+[PASS] T3d_download_verify: SHA-256 matches: 6a065751e4c52d6b...
+[PASS] T3e_etag_note: ETag is a compound hash (not content SHA-256): "c5635a09b255e75a875ba729090920a0-13" — application MUST maintain its own hash
+[PASS] T3f_ranged_get: first 1024 bytes match
+
+=== Test 4: Tenant isolation ===
+[PASS] T4a_cross_bucket_isolation: correctly rejected: NoSuchKey
+[NOT TESTED] T4b_prefix_restriction: Garage has no per-key prefix grants. Backend must enforce tenants/{tenant_id}/ path prefix. Keys cannot be scoped to a prefix within a bucket.
+
+=== Test 5: Unsupported S3 operations ===
+[PASS] T5_put_bucket_policy: correctly rejected: NotImplemented
+[PASS] T5_get_bucket_policy: correctly rejected: NotImplemented
+[PASS] T5_put_bucket_versioning: correctly rejected: NotImplemented
+[PASS] T5_put_object_lock_configuration: correctly rejected: NotImplemented
+
+=== Test 6: Backup and restore (quiesced) ===
+  Uploaded test/backup-verify.bin, SHA-256=0f06027fcef27c02...
+  Snapshot output: [2m2026-12-07T08:10:22.242008Z[0m [32m INFO[0m [2mgarage_net::netapp[0m[2m:[0m Connected to 127.0.0.1:3901, negotiating handshake...
+[2m2026-12-07T08:10:22.284133Z[0m [32m INFO[0m [2mgarage_net::netapp[0m[2m:[0m Connection established to 737bbb7a80bd07f8
+Node              Result
+737bbb7a80bd07f8  Snapshot created
+[PASS] T6a_metadata_snapshot: [2m2026-12-07T08:10:22.242008Z[0m [32m INFO[0m [2mgarage_net::netapp[0m[2m:[0m Connected to 127.0.0.1:3901, nego
+[PASS] T6b_copy_meta: copied to /home/signity/ai-ml-engineering-studio/spikes/garage/results/garage-backup/meta
+[PASS] T6b_copy_data: copied to /home/signity/ai-ml-engineering-studio/spikes/garage/results/garage-backup/data
+[PASS] T6c_restore_container: 
+[PASS] T6d_restore_verify: SHA-256 matches: 0f06027fcef27c02...
+
+=== SUMMARY ===
+  FAIL                 T1a_create_bucket
+  PASS                 T2a_gen_presigned_put
+  PASS                 T2b_presigned_put_upload
+  PASS                 T2c_presigned_get_download
+  PASS                 T2d_tampered_url
+  PASS                 T2e_expired_url
+  PASS                 T3a_create_multipart
+  PASS                 T3b_upload_parts
+  PASS                 T3c_complete_multipart
+  PASS                 T3d_download_verify
+  PASS                 T3e_etag_note
+  PASS                 T3f_ranged_get
+  PASS                 T4a_cross_bucket_isolation
+  NOT TESTED           T4b_prefix_restriction
+  PASS                 T5_put_bucket_policy
+  PASS                 T5_get_bucket_policy
+  PASS                 T5_put_bucket_versioning
+  PASS                 T5_put_object_lock_configuration
+  PASS                 T6a_metadata_snapshot
+  PASS                 T6b_copy_meta
+  PASS                 T6b_copy_data
+  PASS                 T6c_restore_container
+  PASS                 T6d_restore_verify
+
+Full results: /home/signity/ai-ml-engineering-studio/spikes/garage/results/results.txt

@@ -1,0 +1,63 @@
+=== Artifact Security Spike Results (2026-12-07 13:42:47) ===
+
+
+=== Test 1: Train and save artifacts (sklearn + XGBoost) ===
+  sklearn accuracy: 0.8650
+[PASS] T1a_sklearn_train_save: accuracy=0.8650, sha256=7f942ff7db93...
+[PASS] T1b_xgboost_train_save: sha256=2bd9fb3afac1...
+
+=== Test 2: Valid artifact loads successfully ===
+[PASS] T2_valid_load: predictions shape=(3,)
+
+=== Test 3: Tampered artifact is rejected ===
+[PASS] T3_tampered_artifact: correctly rejected: artifact hash mismatch: actual=f4da0a90a9d9694d manifest=7f942ff7db93e8c1
+
+=== Test 4: Tampered signature is rejected ===
+[PASS] T4_tampered_sig: bad signature rejected: InvalidSignature
+
+=== Test 5: Wrong tenant is rejected ===
+[PASS] T5_wrong_tenant: correctly rejected: tenant mismatch: manifest=tenant-a db=tenant-B
+
+=== Test 6: Manifest substitution (attacker replaces manifest, keeps sig) ===
+[PASS] T6_manifest_substitution: signature verification caught manifest change
+
+=== Test 7: DB pointer manipulation (attacker swaps DB row to other tenant's artifact) ===
+[PASS] T7_db_pointer_manipulation: signature check caught manifest change
+
+=== Test 8: Replay of an older valid artifact (v1 swapped in as v3) ===
+[PASS] T8_replay_older_artifact: version mismatch caught: version mismatch: manifest=1 db=3
+
+=== Test 9: Key rotation ===
+[PASS] T9a_old_key_still_verifies_v1: key-v1 still verifies model-1/v1
+[PASS] T9b_new_key_verifies_v2: key-v2 verifies model-1/v2
+[PASS] T9c_cross_key_rejected: v1 sig rejected by key-v2 (correct)
+
+=== Test 10: Cache key includes tenant_id ===
+[PASS] T10_cache_key_isolation: keys are distinct: 'model_cache:tenant-a:model-1:1' vs 'model_cache:tenant-b:model-1:1'
+
+=== Test 11: Path traversal in storage key ===
+[PASS] T11_path_traversal: correctly blocked key: '../../../etc/passwd'
+[PASS] T11_path_traversal: correctly blocked key: 'tenants/tenant-b/../tenant-a/secrets'
+[PASS] T11_path_traversal: correctly blocked key: '/absolute/path'
+[PASS] T11_path_traversal: correctly blocked key: 'tenants/tenant-a/../../tenant-b/model.joblib'
+
+=== SUMMARY ===
+  PASS                 T1a_sklearn_train_save
+  PASS                 T1b_xgboost_train_save
+  PASS                 T2_valid_load
+  PASS                 T3_tampered_artifact
+  PASS                 T4_tampered_sig
+  PASS                 T5_wrong_tenant
+  PASS                 T6_manifest_substitution
+  PASS                 T7_db_pointer_manipulation
+  PASS                 T8_replay_older_artifact
+  PASS                 T9a_old_key_still_verifies_v1
+  PASS                 T9b_new_key_verifies_v2
+  PASS                 T9c_cross_key_rejected
+  PASS                 T10_cache_key_isolation
+  PASS                 T11_path_traversal
+  PASS                 T11_path_traversal
+  PASS                 T11_path_traversal
+  PASS                 T11_path_traversal
+
+Full results: /home/signity/ai-ml-engineering-studio/spikes/artifacts/results/results.txt

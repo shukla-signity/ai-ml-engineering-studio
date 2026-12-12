@@ -1,0 +1,42 @@
+[
+  [
+    "TA_no_double_claim",
+    "PASS",
+    "All 10 jobs claimed exactly once"
+  ],
+  [
+    "TB_crash_recovery",
+    "PASS",
+    "Job 11 recovered to status='todo'"
+  ],
+  [
+    "TC_retry",
+    "PASS",
+    "Job failed after 3 attempts"
+  ],
+  [
+    "TD_no_open_tx",
+    "PASS",
+    "No idle-in-transaction connections during job execution"
+  ],
+  [
+    "TD_long_running_completes",
+    "PASS",
+    "Long job completed and recorded"
+  ],
+  [
+    "TE_idempotency",
+    "FAIL",
+    "output_key='None', advanced1=False  expected 'tenants/t1/models/v3'"
+  ],
+  [
+    "TF_cancellation",
+    "PASS",
+    "Job 14 stopped cooperatively after cancel flag"
+  ],
+  [
+    "CHILD_PROCESS_PATTERN",
+    "NOT TESTED",
+    "Child-process spawn (subprocess.Popen + resource limits + heartbeat + cancel via SIGTERM + OOM detection + orphan cleanup after parent crash) is documented in the report. Full test requires Docker resource limits and multiple containers; deferred to integration testing."
+  ]
+]
