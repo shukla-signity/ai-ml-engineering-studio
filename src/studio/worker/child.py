@@ -15,9 +15,11 @@ import time
 import traceback
 
 from studio.config import get_settings
-from studio.storage.local import LocalStore
+from studio.datasets import DatasetRepo
+from studio.storage.factory import build_store
+from studio.storage.keys import attempt_prefix
 from studio.worker.queue import Queue
-from studio.worker.tasks import TASKS, PermanentTaskError, TaskContext
+from studio.worker.tasks import TASKS, PermanentTaskError, TaskContext, job_tenant
 
 EXIT_OK, EXIT_TRANSIENT, EXIT_PERMANENT, EXIT_ORPHANED = 0, 1, 2, 3
 
@@ -39,15 +41,17 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = get_settings()
     queue = Queue(settings.database_url)
-    store = LocalStore(settings.storage_dir)
+    store = build_store(settings)
     job = queue.get_job(args.job_id)
     if job is None:
         print(f"job {args.job_id} not found", file=sys.stderr)
         return EXIT_PERMANENT
 
-    out_dir = store.attempt_dir(args.job_id, args.attempt)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ctx = TaskContext(queue, store, args.job_id, args.attempt, out_dir)
+    tenant = job_tenant(job["payload"], settings.default_tenant)
+    prefix = attempt_prefix(tenant, args.job_id, args.attempt)
+    ctx = TaskContext(
+        queue, store, DatasetRepo(settings.database_url), args.job_id, args.attempt, tenant, prefix
+    )
     try:
         TASKS[job["task_name"]](job["payload"], ctx)
     except PermanentTaskError as exc:

@@ -11,7 +11,9 @@ import pytest
 
 from studio import db
 from studio.config import get_settings
-from studio.storage.local import LocalStore
+from studio.storage.local import LocalBackend
+from studio.storage.objects import ObjectStore
+from studio.storage.registry import ObjectRegistry
 from studio.worker.queue import Queue
 from studio.worker.worker import Worker
 
@@ -42,7 +44,7 @@ def database_url() -> str:
 @pytest.fixture
 def clean_db(database_url: str) -> str:
     with psycopg.connect(database_url, autocommit=True) as conn:
-        conn.execute("TRUNCATE jobs, job_runs RESTART IDENTITY CASCADE")
+        conn.execute("TRUNCATE jobs, job_runs, datasets, objects RESTART IDENTITY CASCADE")
     return database_url
 
 
@@ -52,16 +54,27 @@ def queue(clean_db: str) -> Queue:
 
 
 @pytest.fixture
-def store(tmp_path) -> LocalStore:
-    return LocalStore(tmp_path / "storage")
+def storage_root(tmp_path):
+    return tmp_path / "storage"
 
 
 @pytest.fixture
-def worker(queue: Queue, store: LocalStore) -> Worker:
+def backend(storage_root) -> LocalBackend:
+    return LocalBackend(storage_root)
+
+
+@pytest.fixture
+def store(backend, clean_db) -> ObjectStore:
+    return ObjectStore(backend, ObjectRegistry(clean_db))
+
+
+@pytest.fixture
+def worker(queue, store, storage_root) -> Worker:
     """A worker with short timings so tests run quickly."""
     return Worker(
         queue,
         store,
+        child_env={"STUDIO_DATABASE_URL": queue.dsn, "STUDIO_STORAGE_DIR": str(storage_root)},
         worker_id="test-worker",
         heartbeat_interval=0.3,
         stale_seconds=2,

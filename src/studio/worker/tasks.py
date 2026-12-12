@@ -5,18 +5,19 @@ produces into ctx.out_dir (attempt-scoped). It does not decide whether the
 result "counts": the worker does that with a compare-and-set in the database.
 """
 
+import io
 import json
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import joblib
-import pandas as pd
 
+from studio.datasets import DatasetRepo, read_dataset
 from studio.ml.train import TrainingError, train_model
-from studio.storage.local import LocalStore
+from studio.storage.base import IntegrityError, ObjectNotFound, StoredObject
+from studio.storage.objects import ObjectStore
 from studio.worker.queue import Queue
 
 
@@ -24,22 +25,37 @@ class PermanentTaskError(Exception):
     """Retrying would give the same result (bad input). The job fails immediately."""
 
 
+def job_tenant(payload: dict[str, Any], default: str) -> str:
+    return payload.get("tenant_id") or default
+
+
 @dataclass
 class TaskContext:
     queue: Queue
-    store: LocalStore
+    store: ObjectStore
+    datasets: DatasetRepo
     job_id: int
     attempt: int
-    out_dir: Path
+    tenant_id: str
+    prefix: str  # attempt-scoped storage prefix; everything a task writes goes below it
 
     def progress(self, percent: int, message: str) -> None:
         self.queue.set_progress(self.job_id, self.attempt, percent, message)
 
+    def save(self, name: str, data: bytes) -> StoredObject:
+        return self.store.put(f"{self.prefix}/{name}", data)
+
 
 def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     ctx.progress(5, "loading dataset")
-    csv = ctx.store.path("datasets", payload["dataset_id"], "data.csv")
-    df = pd.read_csv(csv)
+    row = ctx.datasets.get(ctx.tenant_id, payload["dataset_id"])
+    if row is None:
+        raise PermanentTaskError("dataset not found")
+    try:
+        df = read_dataset(ctx.store, row["object_key"])
+    except (IntegrityError, ObjectNotFound) as exc:
+        # Retrying would read the same bad bytes.
+        raise PermanentTaskError(f"dataset file failed verification: {exc}") from exc
 
     ctx.progress(20, "training model")
     try:
@@ -48,9 +64,11 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
         raise PermanentTaskError(str(exc)) from exc
 
     ctx.progress(90, "saving model")
-    joblib.dump(pipe, ctx.out_dir / "model.joblib")
+    buf = io.BytesIO()
+    joblib.dump(pipe, buf)
+    ctx.save("model.joblib", buf.getvalue())
     meta = {"dataset_id": payload["dataset_id"], **info}
-    (ctx.out_dir / "meta.json").write_text(json.dumps(meta))
+    ctx.save("meta.json", json.dumps(meta).encode())  # last: it marks the attempt complete
 
 
 def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
@@ -68,7 +86,7 @@ def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     for i in range(steps):
         ctx.progress(int(100 * i / steps), f"sleeping {i + 1}/{steps}")
         time.sleep(seconds / steps)
-    (ctx.out_dir / "result.txt").write_text(f"slept {seconds}s on attempt {ctx.attempt}")
+    ctx.save("result.txt", f"slept {seconds}s on attempt {ctx.attempt}".encode())
 
 
 TASKS: dict[str, Callable[[dict[str, Any], TaskContext], None]] = {
