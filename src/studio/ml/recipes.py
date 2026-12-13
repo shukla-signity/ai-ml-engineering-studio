@@ -50,6 +50,9 @@ class Recipe:
     params_model: type[BaseModel]
     describe: str
     apply: Callable[[pd.DataFrame, Any], Any]
+    #: parameters that *define* the label (what counts as "stopped buying"). Whoever proposes
+    #: the recipe must have them confirmed by the person before the label is trusted.
+    definition_params: tuple[str, ...] = ()
 
     def parse(self, params: dict[str, Any]) -> Any:
         try:
@@ -111,6 +114,7 @@ RECIPES: dict[str, Recipe] = {
             InactivityChurn,
             "customers who stop buying for N days",
             _inactivity_churn,
+            definition_params=("window_days",),
         ),  # fmt: skip
         Recipe(
             "future_purchase_of",
@@ -118,6 +122,7 @@ RECIPES: dict[str, Recipe] = {
             FuturePurchaseOf,
             "customers who will buy a given product within N days",
             _future_purchase,
+            definition_params=("product", "window_days"),
         ),  # fmt: skip
         Recipe(
             "aggregate_forecast",
@@ -128,3 +133,17 @@ RECIPES: dict[str, Recipe] = {
         ),  # fmt: skip
     ]
 }
+
+
+_TYPE_NAMES = {"integer": "integer", "string": "text", "number": "number"}
+
+
+def catalog() -> list[dict[str, Any]]:
+    """The recipes in a form an LLM prompt can list: id, task, what it does, its parameters."""
+    out = []
+    for r in RECIPES.values():
+        props = r.params_model.model_json_schema()["properties"]
+        params = {n: _TYPE_NAMES.get(p.get("type", ""), "text") for n, p in props.items()}
+        out.append({"id": r.id, "task": r.task, "describe": r.describe, "params": params,
+                    "user_defined": list(r.definition_params)})  # fmt: skip
+    return out
