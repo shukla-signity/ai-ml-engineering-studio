@@ -127,3 +127,47 @@ def test_set_limits(cli, clean_db):
     assert row == (7, 50)  # only the named limit changed
     assert cli("set-limits", "ghost", "--max-concurrent", "1")[0] == 1
     assert cli("set-limits", "newco", "--max-concurrent", "0")[0] == 1  # DB check rejects 0
+
+
+def test_0004_adds_reports_to_a_database_that_already_has_datasets(legacy_db):
+    db.upgrade(legacy_db, "0003")
+    key = "tenants/acme/datasets/" + "1" * 32 + "/data.parquet"
+    with psycopg.connect(legacy_db, autocommit=True) as conn:
+        conn.execute("INSERT INTO tenants (id, name) VALUES ('acme', 'acme')")
+        conn.execute(
+            "INSERT INTO objects (key, tenant_id, sha256, size_bytes) VALUES (%s, 'acme', %s, 1)",
+            (key, "a" * 64),
+        )
+        conn.execute(
+            "INSERT INTO datasets (id, tenant_id, name, row_count, profile, object_key) "
+            "VALUES (%s, 'acme', 'd', 1, '{}', %s)",
+            ("1" * 32, key),
+        )
+
+    db.upgrade(legacy_db, "0004")
+
+    with psycopg.connect(legacy_db, autocommit=True) as conn:
+        assert conn.execute("SELECT count(*) FROM datasets").fetchone()[0] == 1  # kept
+        conn.execute("INSERT INTO tenants (id, name) VALUES ('globex', 'globex')")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):  # someone else's dataset
+            conn.execute(
+                "INSERT INTO dataset_reports (dataset_id, tenant_id, report) "
+                "VALUES (%s, 'globex', '{}')",
+                ("1" * 32,),
+            )
+        conn.execute(
+            "INSERT INTO dataset_reports (dataset_id, tenant_id, report) VALUES (%s, 'acme', '{}')",
+            ("1" * 32,),
+        )
+
+    from alembic import command
+    from alembic.config import Config
+
+    cfg = Config(str(db.ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(db.ROOT / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", db.sqlalchemy_url(legacy_db).replace("%", "%%"))
+    command.downgrade(cfg, "0003")
+    with psycopg.connect(legacy_db) as conn:
+        assert conn.execute("SELECT count(*) FROM datasets").fetchone()[0] == 1
+        assert conn.execute("SELECT to_regclass('dataset_reports')").fetchone()[0] is None
+    command.upgrade(cfg, "head")

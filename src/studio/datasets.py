@@ -71,7 +71,7 @@ def _check_names(header: list[str]) -> list[str]:
     return names
 
 
-def _kind(dtype: pl.DataType) -> str:
+def kind_of(dtype: pl.DataType) -> str:
     if dtype.is_integer():
         return "integer"
     if dtype.is_float():
@@ -118,7 +118,7 @@ def parse_csv(data: bytes) -> tuple[pl.DataFrame, list[dict[str, Any]]]:
         dtype = df.schema[name]
         if dtype == pl.Null:
             df = df.with_columns(pl.col(name).cast(pl.String))
-        elif _kind(dtype) == "other":
+        elif kind_of(dtype) == "other":
             raise DatasetError(f"column '{name}' has an unsupported type ({dtype})")
         elif dtype.is_float():
             s = df[name]
@@ -147,7 +147,7 @@ def profile_frame(df: pl.DataFrame, warnings: list[dict[str, Any]] | None = None
     columns = []
     for name in df.columns:
         s = df[name]
-        kind = _kind(s.dtype)
+        kind = kind_of(s.dtype)
         nulls = s.null_count()
         n_unique = s.drop_nulls().n_unique()
         col: dict[str, Any] = {
@@ -203,9 +203,14 @@ def safe_name(filename: str | None) -> str:
     return base or "dataset.csv"
 
 
+def read_dataset_frame(store: ObjectStore, object_key: str) -> pl.DataFrame:
+    """Load a stored dataset (hash-verified) as a Polars frame."""
+    return pl.read_parquet(io.BytesIO(store.get(object_key)))
+
+
 def read_dataset(store: ObjectStore, object_key: str) -> pd.DataFrame:
     """Load a stored dataset (hash-verified) as a pandas frame for scikit-learn."""
-    return pl.read_parquet(io.BytesIO(store.get(object_key))).to_pandas()
+    return read_dataset_frame(store, object_key).to_pandas()
 
 
 # ---- database ---------------------------------------------------------------
@@ -251,3 +256,49 @@ class DatasetRepo:
                 "WHERE d.tenant_id = %s AND d.id = %s",
                 (validate_tenant_id(tenant_id), check_id(dataset_id)),
             ).fetchone()
+
+    # ---- quality reports ----------------------------------------------------
+    # One row per (dataset, target, task); target and task are '' for the dataset-only
+    # report. Re-analysing replaces the row: the dataset never changes, so the same
+    # inputs give the same report (this also makes a retried job harmless).
+
+    def save_report(
+        self,
+        tenant_id: str,
+        dataset_id: str,
+        target: str | None,
+        task: str | None,
+        report: dict[str, Any],
+        job_id: int | None = None,
+    ) -> None:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO dataset_reports (dataset_id, tenant_id, target, task, report, job_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (dataset_id, target, task) DO UPDATE "
+                "SET report = EXCLUDED.report, job_id = EXCLUDED.job_id, created_at = now() "
+                "WHERE dataset_reports.tenant_id = EXCLUDED.tenant_id",
+                (
+                    check_id(dataset_id),
+                    validate_tenant_id(tenant_id),
+                    target or "",
+                    task or "",
+                    Jsonb(report),
+                    job_id,
+                ),
+            )
+            if cur.rowcount != 1:
+                # The row exists but belongs to another tenant. Never overwrite it.
+                raise PermissionError("that dataset's report belongs to another tenant")
+
+    def get_report(
+        self, tenant_id: str, dataset_id: str, target: str | None, task: str | None
+    ) -> dict[str, Any] | None:
+        """Tenant-scoped, like get(): another tenant's report behaves like a missing one."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT report FROM dataset_reports "
+                "WHERE tenant_id = %s AND dataset_id = %s AND target = %s AND task = %s",
+                (validate_tenant_id(tenant_id), check_id(dataset_id), target or "", task or ""),
+            ).fetchone()
+            return row["report"] if row else None

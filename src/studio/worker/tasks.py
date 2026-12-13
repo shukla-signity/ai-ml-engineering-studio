@@ -14,8 +14,9 @@ from typing import Any
 
 import joblib
 
-from studio.datasets import DatasetRepo, read_dataset
+from studio.datasets import DatasetRepo, read_dataset, read_dataset_frame
 from studio.ml.train import TrainingError, train_model
+from studio.quality import build_report
 from studio.storage.base import IntegrityError, ObjectNotFound, StoredObject
 from studio.storage.objects import ObjectStore
 from studio.worker.queue import Queue
@@ -72,6 +73,33 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     ctx.save("meta.json", json.dumps(meta).encode())  # last: it marks the attempt complete
 
 
+def quality_task(payload: dict[str, Any], ctx: TaskContext) -> None:
+    """Build the dataset quality report and store it. payload: dataset_id, target, task
+    (target and task are both null for the report that needs no target).
+
+    The report is a pure function of the (immutable) dataset and the thresholds, so it is
+    written straight to the database: a retried or late attempt writes the same thing.
+    """
+    ctx.progress(5, "loading dataset")
+    row = ctx.datasets.get(ctx.tenant_id, payload["dataset_id"])
+    if row is None:
+        raise PermanentTaskError("dataset not found")
+    try:
+        df = read_dataset_frame(ctx.store, row["object_key"])
+    except (IntegrityError, ObjectNotFound) as exc:
+        raise PermanentTaskError(f"dataset file failed verification: {exc}") from exc
+
+    ctx.progress(30, "checking data quality")
+    target, task = payload.get("target"), payload.get("task")
+    try:
+        report = build_report(df, target, task)
+    except ValueError as exc:  # bad target/task for this dataset: retrying can't help
+        raise PermanentTaskError(str(exc)) from exc
+
+    ctx.progress(90, "saving report")
+    ctx.datasets.save_report(ctx.tenant_id, payload["dataset_id"], target, task, report, ctx.job_id)
+
+
 def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     """Diagnostic task for tests and failure demos.
 
@@ -92,5 +120,6 @@ def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
 
 TASKS: dict[str, Callable[[dict[str, Any], TaskContext], None]] = {
     "train": train_task,
+    "quality": quality_task,
     "sleep": sleep_task,
 }

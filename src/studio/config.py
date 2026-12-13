@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     tenant_max_concurrent_jobs: int = 2
     tenant_max_queued_jobs: int = 50
 
+    # Queue a dataset quality report (no target needed) as soon as a dataset is uploaded.
+    quality_on_upload: bool = True
+
     # Worker timing (seconds). Keep stale_seconds comfortably above heartbeat_interval.
     worker_heartbeat_interval: float = 5
     worker_stale_seconds: float = 30

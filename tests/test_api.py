@@ -13,6 +13,14 @@ OTHER = "globex"
 MINE = "acme"
 
 
+@pytest.fixture(autouse=True)
+def _no_upload_report(monkeypatch):
+    """These tests are about upload and training mechanics and call worker.run_once() to run
+    the training job. A quality job queued by every upload would be claimed first, so it
+    is switched off here. The upload-time report is covered in test_quality_api.py."""
+    monkeypatch.setenv("STUDIO_QUALITY_ON_UPLOAD", "false")
+
+
 @pytest.fixture
 def app(clean_db, storage_root):
     return create_app(storage_root, clean_db)

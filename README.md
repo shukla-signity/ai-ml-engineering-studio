@@ -4,8 +4,9 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 4 (API-key auth, tenants and roles, per-tenant job limits). See `docs/architecture-spikes-report.md` for the
-> evidence behind the architecture decisions.
+> Status: Phase 5A (dataset quality report) on top of Phase 4 (API-key auth, tenants and
+> roles, per-tenant job limits). See `docs/architecture-spikes-report.md` for the evidence
+> behind the architecture decisions.
 
 ## Quick start
 
@@ -37,6 +38,16 @@ Upload a CSV, pick the target column and problem type, train (a worker picks the
 up; the UI shows progress), then predict. Try `kill -9` on the worker mid-training and
 start another: the job is recovered and finishes once.
 
+## Dataset quality report
+
+Every upload queues a background `quality` job. `POST /datasets/{id}/analyze` with
+`{"target": "...", "task": "classification|regression"}` builds a report for that goal, and
+`GET /datasets/{id}/report[?target=&task=]` returns it (202 while pending). Each check is
+`pass | warn | fail` with the measured value, the threshold and a plain-language reason;
+there is no opaque score. Columns that would hurt training (constant, identifier-like,
+nearly empty, leaking the target) are listed in `excluded_columns`. Details:
+`docs/decisions/0005-dataset-quality-report.md`.
+
 ## How jobs work
 
 `POST /models/train` returns `202` with a `job_id`. A worker claims the job with
@@ -58,7 +69,7 @@ Details: `docs/decisions/0003-storage-and-datasets.md`.
 
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `datasets.py`, `ml`; `signer` and `inference` come later)
+- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `ml`; `signer` and `inference` come later)
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log

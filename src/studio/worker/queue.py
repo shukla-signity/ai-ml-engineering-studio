@@ -52,13 +52,15 @@ class Queue:
             ).fetchone()
             return row["id"]
 
-    def active_count(self, tenant_id: str) -> int:
-        """Queued + running jobs of one tenant (for the max_queued_jobs limit)."""
+    def active_count(self, tenant_id: str, *, exclude_task: str | None = None) -> int:
+        """Queued + running jobs of one tenant (for the max_queued_jobs limit), optionally
+        not counting one kind of job."""
         with self._connect() as conn:
             return conn.execute(
                 "SELECT count(*) AS n FROM jobs "
-                "WHERE tenant_id = %s AND status IN ('todo', 'doing')",
-                (tenant_id,),
+                "WHERE tenant_id = %s AND status IN ('todo', 'doing') "
+                "AND (%s::text IS NULL OR task_name <> %s::text)",
+                (tenant_id, exclude_task, exclude_task),
             ).fetchone()["n"]
 
     def request_cancel(self, job_id: int) -> str | None:
@@ -280,6 +282,18 @@ class Queue:
                 self._JOB_SELECT + " WHERE j.task_name = 'train' AND j.payload->>'model_id' = %s"
                 " AND j.tenant_id = %s",
                 (model_id, tenant_id),
+            ).fetchone()
+
+    def find_latest_job(
+        self, tenant_id: str, task_name: str, payload_subset: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """The newest job of this tenant and kind whose payload contains ``payload_subset``
+        (JSON containment; a None value matches a JSON null)."""
+        with self._connect() as conn:
+            return conn.execute(
+                self._JOB_SELECT + " WHERE j.tenant_id = %s AND j.task_name = %s"
+                " AND j.payload @> %s::jsonb ORDER BY j.id DESC LIMIT 1",
+                (tenant_id, task_name, json.dumps(payload_subset)),
             ).fetchone()
 
     def list_runs(self, job_id: int) -> list[dict[str, Any]]:
