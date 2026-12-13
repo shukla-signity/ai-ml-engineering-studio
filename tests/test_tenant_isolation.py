@@ -32,6 +32,7 @@ def world(app, auth, worker):
 
     csv = make_df().to_csv(index=False).encode()
     ds = a.post("/datasets", files={"file": ("d.csv", io.BytesIO(csv), "text/csv")}).json()
+    assert worker.run_once() is True  # the quality report queued by the upload
     done = a.post(
         "/models/train",
         json={"dataset_id": ds["dataset_id"], "target": "spend", "task": "regression"},
@@ -60,6 +61,11 @@ def world(app, auth, worker):
 # (method, path template, json body). Each is a request *from globex* naming acme's resources.
 ATTACKS = [
     ("GET", "/datasets/{ds}", None),
+    ("GET", "/datasets/{ds}/report", None),
+    ("GET", "/datasets/{ds}/report?target=spend&task=regression", None),
+    ("POST", "/datasets/{ds}/taskspec/validate", {"task": "regression", "target": "spend"}),
+    ("POST", "/datasets/{ds}/analyze", {}),
+    ("POST", "/datasets/{ds}/analyze", {"target": "spend", "task": "regression"}),
     (
         "POST",
         "/models/train",
@@ -100,7 +106,7 @@ def fill(value, world):
 
 def shape(path: str) -> str:
     """A path with its parameter names erased: /jobs/{job_id} and /jobs/{job} match."""
-    return re.sub(r"\{[^}]*\}", "{}", path)
+    return re.sub(r"\{[^}]*\}", "{}", path.split("?")[0])
 
 
 def test_every_route_is_covered(app):
@@ -125,6 +131,8 @@ def test_another_tenant_gets_404_for_every_resource(world, method, path, body):
 
 GHOSTS = [
     ("GET", "/datasets/{ds}"),
+    ("GET", "/datasets/{ds}/report"),
+    ("POST", "/datasets/{ds}/analyze"),
     ("GET", "/jobs/{job}"),
     ("POST", "/jobs/{queued_job}/cancel"),
     ("GET", "/models/{model}"),

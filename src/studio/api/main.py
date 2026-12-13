@@ -23,12 +23,13 @@ import joblib
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 import studio
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
 from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
+from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
 from studio.storage.base import IntegrityError
 from studio.storage.keys import InvalidIdError, check_id, new_id, tenant_key, tenant_of
@@ -59,6 +60,19 @@ class TrainRequest(BaseModel):
     task: Task
 
 
+class AnalyzeRequest(BaseModel):
+    """Which goal to judge the dataset against. Leave both out for the dataset-only report."""
+
+    target: str | None = None
+    task: Task | None = None
+
+    @model_validator(mode="after")
+    def _both_or_neither(self):
+        if (self.target is None) != (self.task is None):
+            raise ValueError("give both target and task, or neither")
+        return self
+
+
 class PredictRequest(BaseModel):
     rows: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_PREDICT_ROWS)
 
@@ -87,6 +101,10 @@ def _dataset_view(row: dict[str, Any]) -> dict[str, Any]:
         "columns": row["profile"]["columns"],
         "warnings": row["profile"]["warnings"],
     }
+
+
+def _quality_payload(dataset_id: str, target: str | None, task: str | None) -> dict[str, Any]:
+    return {"dataset_id": dataset_id, "target": target, "task": task}
 
 
 def create_app(storage_dir: str | Path | None = None, database_url: str | None = None) -> FastAPI:
@@ -241,6 +259,13 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         except Exception:
             store.delete(key)  # don't leave an orphan file behind
             raise
+        if settings.quality_on_upload:
+            # Not counted against the tenant's queue limit: it must not eat training capacity.
+            try:
+                queue.enqueue("quality", _quality_payload(dataset_id, None, None), tenant_id=tenant)
+            except Exception:
+                # The upload succeeded; the report can still be requested with /analyze.
+                log.exception("could not queue the quality report for dataset %s", dataset_id)
         return _dataset_view(datasets.get(tenant, dataset_id))
 
     @app.get("/datasets/{dataset_id}")
@@ -249,6 +274,76 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         if row is None:
             raise HTTPException(404, "dataset not found")
         return _dataset_view(row)
+
+    # ---- data quality ---------------------------------------------------
+
+    def _over_queue_limit(tenant: str, **count_args) -> bool:
+        limit = (auth.get_tenant(tenant) or {}).get("max_queued_jobs")
+        return limit is not None and queue.active_count(tenant, **count_args) >= limit
+
+    @app.post("/datasets/{dataset_id}/analyze", status_code=202)
+    def analyze_dataset(
+        dataset_id: str, req: AnalyzeRequest | None = None, tenant: str = Depends(get_tenant)
+    ):
+        """Queue a quality report for this dataset, for a target and task or without one.
+        Asking again while the same report is still being built returns the same job."""
+        req = req or AnalyzeRequest()
+        row = datasets.get(tenant, dataset_id)
+        if row is None:
+            raise HTTPException(404, "dataset not found")
+        if req.target is not None and req.target not in [
+            c["name"] for c in row["profile"]["columns"]
+        ]:
+            raise HTTPException(422, f"target column '{req.target}' not found")
+        payload = _quality_payload(dataset_id, req.target, req.task)
+        current = queue.find_latest_job(tenant, "quality", payload)
+        if current is not None and current["status"] in ("todo", "doing"):
+            return {"job_id": current["id"], "status": current["status"]}
+        if _over_queue_limit(tenant):
+            raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
+        return {"job_id": queue.enqueue("quality", payload, tenant_id=tenant), "status": "todo"}
+
+    @app.get("/datasets/{dataset_id}/report")
+    def dataset_report(
+        dataset_id: str,
+        target: str | None = None,
+        task: Task | None = None,
+        tenant: str = Depends(get_tenant),
+    ):
+        """The quality report: ``status`` is ready (with the report), pending (202) or failed.
+        Pass both target and task for the goal-specific report, neither for the basic one."""
+        if (target is None) != (task is None):
+            raise HTTPException(422, "give both target and task, or neither")
+        if datasets.get(tenant, dataset_id) is None:
+            raise HTTPException(404, "dataset not found")
+        report = datasets.get_report(tenant, dataset_id, target, task)
+        if report is not None:
+            return {"status": "ready", "dataset_id": dataset_id, "report": report}
+        job = queue.find_latest_job(tenant, "quality", _quality_payload(dataset_id, target, task))
+        if job is None:
+            raise HTTPException(404, "no report yet; request one with POST /datasets/{id}/analyze")
+        body = {"status": "pending", "dataset_id": dataset_id, "job_id": job["id"]}
+        if job["status"] in ("todo", "doing"):
+            body.update(progress=job["progress"] or 0, message=job["message"])
+            return JSONResponse(status_code=202, content=body)
+        return {**body, "status": "failed", "error": job["error"] or f"job {job['status']}"}
+
+    @app.post("/datasets/{dataset_id}/taskspec/validate")
+    def validate_spec(dataset_id: str, spec: TaskSpec, tenant: str = Depends(get_tenant)):
+        """Check a task spec against this dataset (and its quality report, if one exists).
+        Nothing is changed or queued; the problems come back in plain language."""
+        row = datasets.get(tenant, dataset_id)
+        if row is None:
+            raise HTTPException(404, "dataset not found")
+        legacy = {"binary": "classification", "multiclass": "classification",
+                  "regression": "regression"}.get(spec.task)  # fmt: skip
+        report = None
+        if spec.target and legacy:
+            report = datasets.get_report(tenant, dataset_id, spec.target, legacy)
+        report = report or datasets.get_report(tenant, dataset_id, None, None)
+        issues = validate_task_spec(spec, row["profile"], report)
+        return {"valid": not issues, "issues": [i.model_dump() for i in issues],
+                "used_report": report is not None}  # fmt: skip
 
     # ---- training jobs --------------------------------------------------
 
@@ -259,11 +354,9 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
             raise HTTPException(404, "dataset not found")
         if req.target not in [c["name"] for c in row["profile"]["columns"]]:
             raise HTTPException(422, f"target column '{req.target}' not found")
-        limit = (auth.get_tenant(tenant) or {}).get("max_queued_jobs")
-        if limit is not None and queue.active_count(tenant) >= limit:
-            raise HTTPException(
-                429, f"too many jobs queued or running ({limit}); wait for some to finish"
-            )
+        # Quality reports don't count: uploading a file must not block training.
+        if _over_queue_limit(tenant, exclude_task="quality"):
+            raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
         model_id = new_id()
         job_id = queue.enqueue(
             "train", {**req.model_dump(), "model_id": model_id}, tenant_id=tenant
