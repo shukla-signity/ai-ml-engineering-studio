@@ -8,8 +8,15 @@ class Settings(BaseSettings):
 
     database_url: str = "postgresql://studio:studio@localhost:5434/studio"
     storage_dir: str = "storage_data"
-    # Until Phase 4 adds authentication, every request belongs to this tenant.
+    # Owner of jobs enqueued without a tenant (internal/diagnostic jobs, pre-Phase-4 data).
+    # API requests always carry the tenant of the authenticated API key.
     default_tenant: str = "default"
+
+    # Limits given to tenants created with `python -m studio.admin create-tenant`.
+    # max_concurrent_jobs: how many of a tenant's jobs may run at once, so one busy
+    # tenant cannot take every worker. max_queued_jobs: queued + running cap (HTTP 429).
+    tenant_max_concurrent_jobs: int = 2
+    tenant_max_queued_jobs: int = 50
 
     # Worker timing (seconds). Keep stale_seconds comfortably above heartbeat_interval.
     worker_heartbeat_interval: float = 5

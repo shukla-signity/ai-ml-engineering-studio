@@ -17,7 +17,6 @@ def main() -> None:
         Queue(s.database_url),
         build_store(s),
         child_env={"STUDIO_DATABASE_URL": s.database_url, "STUDIO_STORAGE_DIR": s.storage_dir},
-        default_tenant=s.default_tenant,
         heartbeat_interval=s.worker_heartbeat_interval,
         stale_seconds=s.worker_stale_seconds,
         sweep_interval=s.worker_sweep_interval,

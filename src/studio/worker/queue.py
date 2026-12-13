@@ -17,6 +17,12 @@ import psycopg
 from psycopg.rows import dict_row
 
 TERMINAL = ("done", "failed", "cancelled")
+DEFAULT_TENANT = "default"
+CLAIM_RETRIES = 5
+
+
+class _LostRace(Exception):
+    """Another worker took a limited tenant's last slot between our pick and our lock."""
 
 
 class Queue:
@@ -28,14 +34,32 @@ class Queue:
 
     # ---- producers ------------------------------------------------------
 
-    def enqueue(self, task_name: str, payload: dict[str, Any], max_attempts: int = 3) -> int:
+    def enqueue(
+        self,
+        task_name: str,
+        payload: dict[str, Any],
+        max_attempts: int = 3,
+        tenant_id: str | None = None,
+    ) -> int:
+        """Queue a job owned by ``tenant_id`` (default: payload['tenant_id'], else the
+        'default' tenant). The tenant must exist."""
+        tenant = tenant_id or payload.get("tenant_id") or DEFAULT_TENANT
         with self._connect() as conn:
             row = conn.execute(
-                "INSERT INTO jobs (task_name, payload, max_attempts) "
-                "VALUES (%s, %s::jsonb, %s) RETURNING id",
-                (task_name, json.dumps(payload), max_attempts),
+                "INSERT INTO jobs (task_name, payload, max_attempts, tenant_id) "
+                "VALUES (%s, %s::jsonb, %s, %s) RETURNING id",
+                (task_name, json.dumps(payload), max_attempts, tenant),
             ).fetchone()
             return row["id"]
+
+    def active_count(self, tenant_id: str) -> int:
+        """Queued + running jobs of one tenant (for the max_queued_jobs limit)."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT count(*) AS n FROM jobs "
+                "WHERE tenant_id = %s AND status IN ('todo', 'doing')",
+                (tenant_id,),
+            ).fetchone()["n"]
 
     def request_cancel(self, job_id: int) -> str | None:
         """Cancel a queued job now, or flag a running one. None if already finished."""
@@ -57,29 +81,66 @@ class Queue:
     # ---- workers --------------------------------------------------------
 
     def claim(self, worker_id: str) -> dict[str, Any] | None:
-        """Atomically take the oldest queued job and open a run row for the attempt."""
-        with self._connect() as conn, conn.transaction():
-            job = conn.execute(
-                """
-                WITH picked AS (
-                    SELECT id FROM jobs WHERE status = 'todo'
-                    ORDER BY id LIMIT 1
-                    FOR UPDATE SKIP LOCKED
-                )
-                UPDATE jobs j SET
-                    status = 'doing', worker_id = %s, heartbeat = now(),
-                    attempts = j.attempts + 1, updated_at = now()
-                FROM picked WHERE j.id = picked.id
-                RETURNING j.id, j.task_name, j.payload, j.attempts, j.max_attempts
-                """,
-                (worker_id,),
-            ).fetchone()
-            if job:
-                conn.execute(
-                    "INSERT INTO job_runs (job_id, attempt, worker_id) VALUES (%s, %s, %s)",
-                    (job["id"], job["attempts"], worker_id),
-                )
-            return job
+        """Atomically take the oldest queued job whose tenant is below its concurrency
+        limit, and open a run row for the attempt.
+
+        Fairness: a tenant at its ``max_concurrent_jobs`` is skipped, so its backlog
+        cannot occupy every worker while other tenants wait. The limit is enforced
+        exactly: before claiming a limited tenant's job we lock that tenant's row
+        (``FOR NO KEY UPDATE``, which doesn't block inserts that reference it) and
+        recount, so two workers can't both take the last slot. If we lost that race we
+        roll back and look again.
+        """
+        for _ in range(CLAIM_RETRIES):
+            with self._connect() as conn:
+                try:
+                    with conn.transaction():
+                        return self._try_claim(conn, worker_id)
+                except _LostRace:
+                    continue  # the transaction was rolled back; look again
+        return None
+
+    def _try_claim(self, conn: psycopg.Connection, worker_id: str):
+        cand = conn.execute(
+            """
+            SELECT j.id, j.tenant_id, t.max_concurrent_jobs AS lim
+            FROM jobs j JOIN tenants t ON t.id = j.tenant_id
+            WHERE j.status = 'todo'
+              AND (t.max_concurrent_jobs IS NULL
+                   OR (SELECT count(*) FROM jobs d
+                       WHERE d.tenant_id = j.tenant_id AND d.status = 'doing')
+                      < t.max_concurrent_jobs)
+            ORDER BY j.id LIMIT 1
+            FOR UPDATE OF j SKIP LOCKED
+            """
+        ).fetchone()
+        if cand is None:
+            return None
+        if cand["lim"] is not None:
+            conn.execute(
+                "SELECT 1 FROM tenants WHERE id = %s FOR NO KEY UPDATE", (cand["tenant_id"],)
+            )
+            running = conn.execute(
+                "SELECT count(*) AS n FROM jobs WHERE tenant_id = %s AND status = 'doing'",
+                (cand["tenant_id"],),
+            ).fetchone()["n"]
+            if running >= cand["lim"]:
+                raise _LostRace  # claim() rolls back and tries again
+        job = conn.execute(
+            """
+            UPDATE jobs SET
+                status = 'doing', worker_id = %s, heartbeat = now(),
+                attempts = attempts + 1, updated_at = now()
+            WHERE id = %s
+            RETURNING id, task_name, payload, attempts, max_attempts, tenant_id
+            """,
+            (worker_id, cand["id"]),
+        ).fetchone()
+        conn.execute(
+            "INSERT INTO job_runs (job_id, attempt, worker_id) VALUES (%s, %s, %s)",
+            (job["id"], job["attempts"], worker_id),
+        )
+        return job
 
     def heartbeat(self, job_id: int, attempt: int, worker_id: str) -> bool | None:
         """Refresh the lease. Returns cancel_requested, or None if the lease was lost
@@ -212,11 +273,13 @@ class Queue:
         with self._connect() as conn:
             return conn.execute(self._JOB_SELECT + " WHERE j.id = %s", (job_id,)).fetchone()
 
-    def find_train_job(self, model_id: str) -> dict[str, Any] | None:
+    def find_train_job(self, model_id: str, tenant_id: str) -> dict[str, Any] | None:
+        """The training job of a model, only if it belongs to ``tenant_id``."""
         with self._connect() as conn:
             return conn.execute(
-                self._JOB_SELECT + " WHERE j.task_name = 'train' AND j.payload->>'model_id' = %s",
-                (model_id,),
+                self._JOB_SELECT + " WHERE j.task_name = 'train' AND j.payload->>'model_id' = %s"
+                " AND j.tenant_id = %s",
+                (model_id, tenant_id),
             ).fetchone()
 
     def list_runs(self, job_id: int) -> list[dict[str, Any]]:

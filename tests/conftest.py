@@ -10,6 +10,7 @@ import psycopg
 import pytest
 
 from studio import db
+from studio.auth import AuthRepo, Principal
 from studio.config import get_settings
 from studio.storage.local import LocalBackend
 from studio.storage.objects import ObjectStore
@@ -41,11 +42,59 @@ def database_url() -> str:
     return url
 
 
+# Tenants that exist in every test database. 'default' owns internal jobs; the others are
+# the tenant ids older tests use directly. Tenants with limits are created by their tests.
+BASE_TENANTS = ("default", "acme", "globex")
+
+
 @pytest.fixture
 def clean_db(database_url: str) -> str:
     with psycopg.connect(database_url, autocommit=True) as conn:
-        conn.execute("TRUNCATE jobs, job_runs, datasets, objects RESTART IDENTITY CASCADE")
+        conn.execute(
+            "TRUNCATE jobs, job_runs, datasets, objects, api_keys, users, tenants "
+            "RESTART IDENTITY CASCADE"
+        )
+        for tenant in BASE_TENANTS:
+            conn.execute("INSERT INTO tenants (id, name) VALUES (%s, %s)", (tenant, tenant))
     return database_url
+
+
+@pytest.fixture
+def auth(clean_db: str) -> AuthRepo:
+    return AuthRepo(clean_db)
+
+
+class Tenant:
+    """A tenant's owner key and a helper to build request headers for any key."""
+
+    def __init__(self, tenant_id: str, owner_key: str, owner: Principal):
+        self.id, self.owner_key, self.owner = tenant_id, owner_key, owner
+
+    @staticmethod
+    def headers(key: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {key}"}
+
+    @property
+    def h(self) -> dict[str, str]:
+        return self.headers(self.owner_key)
+
+
+def make_tenant(auth: AuthRepo, tenant_id: str, **limits) -> Tenant:
+    """Create a tenant (which already exists for BASE_TENANTS: it is replaced)."""
+    with psycopg.connect(auth.dsn, autocommit=True) as conn:
+        conn.execute("DELETE FROM tenants WHERE id = %s AND id <> 'default'", (tenant_id,))
+    if tenant_id == "default":
+        raise ValueError("'default' is created by the clean_db fixture")
+    user, key = auth.create_tenant(
+        tenant_id,
+        tenant_id,
+        f"owner@{tenant_id}.example.com",
+        limits.get("max_concurrent_jobs"),
+        limits.get("max_queued_jobs"),
+    )
+    principal = auth.authenticate(key.plaintext)
+    assert principal and principal.user_id == user["id"]
+    return Tenant(tenant_id, key.plaintext, principal)
 
 
 @pytest.fixture
