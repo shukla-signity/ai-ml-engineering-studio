@@ -4,7 +4,7 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 3 (hash-verified, tenant-prefixed storage; validated Parquet datasets). See `docs/architecture-spikes-report.md` for the
+> Status: Phase 4 (API-key auth, tenants and roles, per-tenant job limits). See `docs/architecture-spikes-report.md` for the
 > evidence behind the architecture decisions.
 
 ## Quick start
@@ -22,11 +22,16 @@ pytest
 ```bash
 pip install -e ".[dev,ui]"
 docker compose up -d --wait                                   # Postgres
-python -c "from studio import db; from studio.config import get_settings; db.upgrade(get_settings().database_url)"
+python -m studio.admin create-tenant acme --email you@example.com   # migrates, prints your API key once
 uvicorn studio.api.main:create_app --factory --port 8000      # API, docs at /docs
 python -m studio.worker                                       # worker (run several if you like)
-streamlit run src/studio/ui/app.py                            # UI on :8501
+streamlit run src/studio/ui/app.py                            # UI on :8501 (paste the API key in the sidebar)
 ```
+
+Every endpoint except `/health` needs `Authorization: Bearer <api key>`. The key decides
+the tenant; one tenant can never see another's datasets, jobs or models (they get 404).
+Owners and admins add users with `POST /users`; `python -m studio.admin set-limits` changes
+a tenant's job limits. Details: `docs/decisions/0004-tenancy-and-auth.md`.
 
 Upload a CSV, pick the target column and problem type, train (a worker picks the job
 up; the UI shows progress), then predict. Try `kill -9` on the worker mid-training and

@@ -25,8 +25,9 @@ class PermanentTaskError(Exception):
     """Retrying would give the same result (bad input). The job fails immediately."""
 
 
-def job_tenant(payload: dict[str, Any], default: str) -> str:
-    return payload.get("tenant_id") or default
+def job_tenant(job: dict[str, Any]) -> str:
+    """The tenant that owns a job: the jobs.tenant_id column, the single source of truth."""
+    return job["tenant_id"]
 
 
 @dataclass

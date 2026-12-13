@@ -1,4 +1,4 @@
-"""Phase 1 Streamlit UI: upload CSV -> train -> predict. Run with:
+"""Streamlit UI: sign in with an API key, upload CSV -> train -> predict. Run with:
 
 streamlit run src/studio/ui/app.py
 """
@@ -15,9 +15,26 @@ st.set_page_config(page_title="AI/ML Engineering Studio", layout="centered")
 st.title("AI/ML Engineering Studio")
 
 
+api_key = st.sidebar.text_input(
+    "API key",
+    type="password",
+    value=os.environ.get("STUDIO_API_KEY", ""),
+    help="Created with `python -m studio.admin create-tenant`, or by an admin of your workspace.",
+)
+if not api_key:
+    st.info("Enter your API key in the sidebar to start.")
+    st.stop()
+
+
 def call(method: str, path: str, **kw):
     try:
-        r = httpx.request(method, f"{API}{path}", timeout=120, **kw)
+        r = httpx.request(
+            method,
+            f"{API}{path}",
+            headers={"Authorization": f"Bearer {api_key}"},
+            timeout=120,
+            **kw,
+        )
     except httpx.HTTPError as exc:
         st.error(f"Cannot reach the API at {API}: {exc}")
         st.stop()
@@ -26,6 +43,9 @@ def call(method: str, path: str, **kw):
         st.stop()
     return r.json()
 
+
+who = call("GET", "/me")
+st.sidebar.caption(f"Signed in as {who['email']} ({who['role']}) in workspace '{who['tenant']}'")
 
 st.header("1. Upload a CSV")
 up = st.file_uploader("Dataset", type="csv")
