@@ -63,6 +63,7 @@ ATTACKS = [
     ("GET", "/datasets/{ds}", None),
     ("GET", "/datasets/{ds}/report", None),
     ("GET", "/datasets/{ds}/report?target=spend&task=regression", None),
+    ("POST", "/datasets/{ds}/taskspec/validate", {"task": "regression", "target": "spend"}),
     ("POST", "/datasets/{ds}/analyze", {}),
     ("POST", "/datasets/{ds}/analyze", {"target": "spend", "task": "regression"}),
     (
