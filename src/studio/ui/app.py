@@ -37,8 +37,16 @@ if up and st.button("Upload"):
 
 ds = st.session_state.get("dataset")
 if ds:
-    st.caption(f"{ds['rows']} rows, {len(ds['columns'])} columns")
-    st.dataframe(ds["columns"], hide_index=True)
+    st.caption(f"{ds['rows']} rows, {len(ds['columns'])} columns (sha256 {ds['sha256'][:12]}...)")
+    st.dataframe(
+        [
+            {k: c.get(k) for k in ("name", "dtype", "nulls", "null_pct", "n_unique", "min", "max")}
+            for c in ds["columns"]
+        ],
+        hide_index=True,
+    )
+    for w in ds["warnings"]:
+        st.warning(f"{w['column'] or 'dataset'}: {w['message']}")
 
     st.header("2. Train")
     names = [c["name"] for c in ds["columns"]]

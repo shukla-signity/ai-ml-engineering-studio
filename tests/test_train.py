@@ -45,3 +45,11 @@ def test_errors_are_clear():
         train_model(df.assign(const=1), "const", "classification")
     with pytest.raises(TrainingError, match="no feature"):
         train_model(df[["spend"]], "spend", "regression")
+
+
+def test_entirely_empty_feature_column_is_dropped():
+    df = make_df().assign(empty=np.nan, empty_text=None)
+    pipe, info = train_model(df, "spend", "regression")
+    assert "empty" not in info["numeric_features"] + info["categorical_features"]
+    assert "empty_text" not in info["numeric_features"] + info["categorical_features"]
+    assert info["metrics"]["r2"] > 0.8

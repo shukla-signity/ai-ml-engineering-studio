@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from studio.storage.keys import attempt_prefix
 from studio.worker.queue import Queue
 from tests.conftest import wait_until
 
@@ -21,8 +22,9 @@ def test_successful_job_writes_attempt_scoped_output(queue, store, worker):
     job_id = queue.enqueue("sleep", {"seconds": 0})
     assert worker.run_once() is True
     job = queue.get_job(job_id)
-    assert job["status"] == "done" and job["output_key"] == f"jobs/{job_id}/attempt-1"
-    assert (store.resolve_output(job["output_key"]) / "result.txt").exists()
+    prefix = attempt_prefix("default", job_id, 1)
+    assert job["status"] == "done" and job["output_key"] == prefix
+    assert store.get(f"{prefix}/result.txt") == b"slept 0.0s on attempt 1"  # hash-verified read
     assert worker.run_once() is False  # queue is empty now
 
 
@@ -64,7 +66,7 @@ def test_running_job_can_be_cancelled(queue, store, worker):
     assert not t.is_alive()
     assert time.monotonic() - started < 15  # nowhere near the 60 s sleep
     assert queue.get_job(job_id)["status"] == "cancelled"
-    assert not store.attempt_dir(job_id, 1).exists()
+    assert store.backend.list_keys(attempt_prefix("default", job_id, 1)) == []
 
 
 def start_worker_process(dsn: str, storage: str) -> subprocess.Popen:
@@ -80,11 +82,11 @@ def start_worker_process(dsn: str, storage: str) -> subprocess.Popen:
     return subprocess.Popen([sys.executable, "-m", "studio.worker"], env=env)
 
 
-def test_kill_9_on_worker_mid_job_is_recovered_exactly_once(queue, store):
+def test_kill_9_on_worker_mid_job_is_recovered_exactly_once(queue, store, storage_root):
     """The Phase 2 acceptance test: a worker is killed with SIGKILL mid-job; the job is
     recovered by another worker and completes once, with no duplicate result."""
     job_id = queue.enqueue("sleep", {"seconds": 4})
-    first = start_worker_process(queue.dsn, str(store.root))
+    first = start_worker_process(queue.dsn, str(storage_root))
     second = None
     try:
         wait_until(lambda: (queue.get_job(job_id) or {}).get("message"), timeout=60)
@@ -92,14 +94,17 @@ def test_kill_9_on_worker_mid_job_is_recovered_exactly_once(queue, store):
         first.send_signal(signal.SIGKILL)  # no cleanup, no goodbye
         first.wait()
 
-        second = start_worker_process(queue.dsn, str(store.root))
+        second = start_worker_process(queue.dsn, str(storage_root))
         wait_until(lambda: queue.get_job(job_id)["status"] == "done", timeout=90)
 
         job = queue.get_job(job_id)
         assert job["attempts"] == 2
         assert run_states(queue, job_id) == ["stalled", "done"]  # exactly one 'done'
-        assert job["output_key"] == f"jobs/{job_id}/attempt-2"
-        assert (store.resolve_output(job["output_key"]) / "result.txt").exists()
+        prefix = attempt_prefix("default", job_id, 2)
+        assert job["output_key"] == prefix
+        assert store.get(f"{prefix}/result.txt").endswith(b"attempt 2")
+        # The dead attempt's output is gone; only the winner's remains.
+        assert store.backend.list_keys(f"tenants/default/jobs/{job_id}") == [f"{prefix}/result.txt"]
     finally:
         for proc in (first, second):
             if proc and proc.poll() is None:
@@ -108,17 +113,23 @@ def test_kill_9_on_worker_mid_job_is_recovered_exactly_once(queue, store):
 
 
 def test_sweeper_removes_dead_attempts_leftovers(queue, store, worker):
-    job_id = queue.enqueue("sleep", {})
-    queue.claim("dead-worker")
-    leftover = store.attempt_dir(job_id, 1)
-    leftover.mkdir(parents=True)
-    (leftover / "partial.bin").write_bytes(b"x")
     from tests.test_queue import age_heartbeat
 
+    job_id = queue.enqueue("sleep", {})
+    queue.claim("dead-worker")
+    prefix = attempt_prefix("default", job_id, 1)
+    store.put(f"{prefix}/partial.bin", b"x")
     age_heartbeat(queue.dsn, job_id)
     worker.sweep()
-    assert not leftover.exists()
+    assert store.backend.list_keys(prefix) == []
+    assert store.registry.get(f"{prefix}/partial.bin") is None  # record removed too
     assert queue.get_job(job_id)["status"] == "todo"
+
+
+def test_failed_attempt_output_is_cleaned_up(queue, store, worker):
+    job_id = queue.enqueue("sleep", {"fail_until_attempt": 99}, max_attempts=1)
+    worker.run_once()
+    assert store.backend.list_keys(f"tenants/default/jobs/{job_id}") == []
 
 
 @pytest.mark.parametrize("returncode", [-9])

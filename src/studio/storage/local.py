@@ -1,74 +1,153 @@
-"""Minimal local-disk store for Phase 1.
+"""Local-filesystem backend.
 
-Phase 3 replaces this with a `StorageBackend` protocol that also enforces tenant
-prefixes and records SHA-256 hashes. The id validation here already blocks path
-traversal: ids are server-generated uuid4 hex strings and nothing else is accepted.
+Safety properties:
+* Keys are validated (see keys.py) AND the resolved path must stay inside the
+  storage root, so even a symlink planted inside the root cannot lead out of it.
+* Writes go to a temp file in the destination directory, are hashed while
+  written, fsynced, then published with an atomic link/rename. A crash or a
+  failed upload never leaves a partial object visible under its real key.
+* Temp files start with ".tmp-"; legal keys cannot, so they never collide.
 """
 
-import json
-import re
-import uuid
+import hashlib
+import os
+import shutil
+import tempfile
 from pathlib import Path
-from typing import Any
+from typing import BinaryIO
 
-_ID = re.compile(r"^[0-9a-f]{32}$")
+from studio.storage.base import (
+    ObjectExists,
+    ObjectNotFound,
+    ObjectTooLarge,
+    PresignNotSupported,
+    StorageError,
+    StoredObject,
+    iter_chunks,
+)
+from studio.storage.keys import InvalidKeyError, validate_key, validate_prefix
+
+TMP_PREFIX = ".tmp-"
 
 
-class InvalidIdError(ValueError):
-    pass
+class LocalBackend:
+    supports_presign = False
 
-
-def attempt_key(job_id: int, attempt: int) -> str:
-    return f"jobs/{int(job_id)}/attempt-{int(attempt)}"
-
-
-class LocalStore:
     def __init__(self, root: str | Path):
-        self.root = Path(root)
-        for kind in ("datasets", "models", "jobs"):
-            (self.root / kind).mkdir(parents=True, exist_ok=True)
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def _path(self, key: str, *, prefix: bool = False) -> Path:
+        (validate_prefix if prefix else validate_key)(key)
+        path = (self.root / key).resolve()
+        if path == self.root or not path.is_relative_to(self.root):
+            raise InvalidKeyError("key resolves outside the storage root")
+        return path
+
+    def save(
+        self,
+        key: str,
+        data: "bytes | BinaryIO",
+        *,
+        max_bytes: int | None = None,
+        overwrite: bool = False,
+    ) -> StoredObject:
+        path = self._path(key)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except (FileExistsError, NotADirectoryError) as exc:
+            raise StorageError("key conflicts with an existing object") from exc
+
+        fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=TMP_PREFIX)
+        tmp = Path(tmp_name)
+        try:
+            digest, size = hashlib.sha256(), 0
+            with os.fdopen(fd, "wb") as out:
+                for chunk in iter_chunks(data):
+                    size += len(chunk)
+                    if max_bytes is not None and size > max_bytes:
+                        raise ObjectTooLarge(f"object larger than {max_bytes} bytes")
+                    digest.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            self._publish(tmp, path, overwrite)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return StoredObject(key=key, size=size, sha256=digest.hexdigest())
 
     @staticmethod
-    def new_id() -> str:
-        return uuid.uuid4().hex
+    def _publish(tmp: Path, path: Path, overwrite: bool) -> None:
+        try:
+            if overwrite:
+                os.replace(tmp, path)
+            else:
+                os.link(tmp, path)  # atomic and fails if the key already exists
+        except FileExistsError as exc:
+            raise ObjectExists("object already exists") from exc
+        except IsADirectoryError as exc:
+            raise StorageError("key conflicts with an existing prefix") from exc
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass  # durability of the directory entry is best-effort
 
-    @staticmethod
-    def check_id(item_id: str) -> str:
-        if not _ID.fullmatch(item_id):
-            raise InvalidIdError("invalid id")
-        return item_id
+    def load(self, key: str, *, max_bytes: int | None = None) -> bytes:
+        path = self._path(key)
+        if not path.is_file():
+            raise ObjectNotFound(key)
+        try:
+            with open(path, "rb") as f:
+                data = f.read() if max_bytes is None else f.read(max_bytes + 1)
+        except FileNotFoundError as exc:
+            raise ObjectNotFound(key) from exc
+        if max_bytes is not None and len(data) > max_bytes:
+            raise ObjectTooLarge(f"object larger than {max_bytes} bytes")
+        return data
 
-    def path(self, kind: str, item_id: str, name: str) -> Path:
-        if kind not in ("datasets", "models"):
-            raise InvalidIdError(f"unknown kind: {kind}")
-        return self.root / kind / self.check_id(item_id) / name
+    def exists(self, key: str) -> bool:
+        return self._path(key).is_file()
 
-    def attempt_dir(self, job_id: int, attempt: int) -> Path:
-        """Attempt-scoped output location: a late or retried attempt can never
-        overwrite the output of the attempt that won."""
-        return self.root / attempt_key(job_id, attempt)
+    def delete(self, key: str) -> bool:
+        path = self._path(key)
+        if not path.is_file():
+            return False
+        path.unlink(missing_ok=True)
+        return True
 
-    def resolve_output(self, output_key: str) -> Path:
-        """Turn a DB-recorded output key into a path, refusing anything outside the root."""
-        p = (self.root / output_key).resolve()
-        if not p.is_relative_to(self.root.resolve()):
-            raise InvalidIdError("output key escapes storage root")
-        return p
+    def delete_prefix(self, prefix: str) -> int:
+        path = self._path(prefix, prefix=True)
+        if path.is_file():
+            path.unlink(missing_ok=True)
+            return 1
+        if not path.is_dir():
+            return 0
+        count = sum(1 for f in path.rglob("*") if f.is_file() and not f.name.startswith(TMP_PREFIX))
+        shutil.rmtree(path, ignore_errors=True)
+        return count
 
-    def write_bytes(self, kind: str, item_id: str, name: str, data: bytes) -> Path:
-        p = self.path(kind, item_id, name)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(data)
-        return p
+    def list_keys(self, prefix: str) -> list[str]:
+        path = self._path(prefix, prefix=True)
+        if path.is_file():
+            return [prefix]
+        if not path.is_dir():
+            return []
+        keys = []
+        for f in sorted(path.rglob("*")):
+            if f.is_symlink() or not f.is_file() or f.name.startswith(TMP_PREFIX):
+                continue
+            key = f.relative_to(self.root).as_posix()
+            try:
+                validate_key(key)
+            except InvalidKeyError:
+                continue  # something placed there from outside; not one of ours
+            keys.append(key)
+        return keys
 
-    def write_json(self, kind: str, item_id: str, name: str, obj: Any) -> None:
-        self.write_bytes(kind, item_id, name, json.dumps(obj).encode())
-
-    def read_json(self, kind: str, item_id: str, name: str) -> Any:
-        p = self.path(kind, item_id, name)
-        if not p.exists():
-            raise FileNotFoundError(f"{kind}/{item_id}")
-        return json.loads(p.read_text())
-
-    def exists(self, kind: str, item_id: str, name: str) -> bool:
-        return self.path(kind, item_id, name).exists()
+    def presign(self, key: str, expires_seconds: int = 300) -> str:
+        validate_key(key)
+        raise PresignNotSupported("the local backend cannot create direct URLs")
