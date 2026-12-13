@@ -2,7 +2,22 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from studio.ml.train import MIN_ROWS, TrainingError, train_model
+from studio.ml.automl import run_experiment
+from studio.ml.automl.run import spec_from_legacy
+from studio.ml.train import MIN_ROWS, TrainingError
+
+
+def train_model(df, target, task):
+    """The older (target, task) request, run through the AutoML engine."""
+    out = run_experiment(df, spec_from_legacy(df, target, task))
+    cfg = out.feature_config
+    info = {
+        "metrics": out.test_metrics,
+        "numeric_features": cfg["numeric"],
+        "categorical_features": [c for c in out.input_columns if c not in cfg["numeric"]],
+        "outcome": out,
+    }
+    return out.model, info
 
 
 def make_df(n=200, seed=0):
@@ -43,7 +58,7 @@ def test_errors_are_clear():
         train_model(df, "city", "regression")
     with pytest.raises(TrainingError, match="2 distinct"):
         train_model(df.assign(const=1), "const", "classification")
-    with pytest.raises(TrainingError, match="no feature"):
+    with pytest.raises(TrainingError, match="no usable feature"):
         train_model(df[["spend"]], "spend", "regression")
 
 

@@ -29,6 +29,7 @@ import studio
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
 from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
+from studio.experiments import ExperimentRepo
 from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
 from studio.storage.base import IntegrityError
@@ -55,9 +56,21 @@ class NewKeyRequest(BaseModel):
 
 
 class TrainRequest(BaseModel):
+    """Either the older ``target`` + ``task``, or a full ``task_spec``."""
+
     dataset_id: str
-    target: str
-    task: Task
+    target: str | None = None
+    task: Task | None = None
+    task_spec: TaskSpec | None = None
+
+    @model_validator(mode="after")
+    def _one_form(self):
+        legacy = self.target is not None or self.task is not None
+        if self.task_spec is not None and legacy:
+            raise ValueError("give either task_spec, or target and task, not both")
+        if self.task_spec is None and (self.target is None or self.task is None):
+            raise ValueError("give task_spec, or both target and task")
+        return self
 
 
 class AnalyzeRequest(BaseModel):
@@ -113,6 +126,7 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
     app = FastAPI(title="AI/ML Engineering Studio", version=studio.__version__)
     store = ObjectStore(LocalBackend(storage_dir or settings.storage_dir), ObjectRegistry(dsn))
     datasets = DatasetRepo(dsn)
+    experiments = ExperimentRepo(dsn)
     queue = Queue(dsn)
     auth = AuthRepo(dsn)
 
@@ -352,14 +366,21 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         row = datasets.get(tenant, req.dataset_id)
         if row is None:
             raise HTTPException(404, "dataset not found")
-        if req.target not in [c["name"] for c in row["profile"]["columns"]]:
+        if req.task_spec is not None:
+            report = datasets.get_report(tenant, req.dataset_id, None, None)
+            issues = validate_task_spec(req.task_spec, row["profile"], report)
+            if issues:
+                raise HTTPException(422, [i.model_dump() for i in issues])
+        elif req.target not in [c["name"] for c in row["profile"]["columns"]]:
             raise HTTPException(422, f"target column '{req.target}' not found")
         # Quality reports don't count: uploading a file must not block training.
         if _over_queue_limit(tenant, exclude_task="quality"):
             raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
         model_id = new_id()
         job_id = queue.enqueue(
-            "train", {**req.model_dump(), "model_id": model_id}, tenant_id=tenant
+            "train",
+            {**req.model_dump(mode="json", exclude_none=True), "model_id": model_id},
+            tenant_id=tenant,
         )
         return {"job_id": job_id, "model_id": model_id, "status": "todo"}
 
@@ -388,9 +409,23 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         meta, _ = trained_model(model_id, tenant)
         return meta
 
+    @app.get("/models/{model_id}/experiment")
+    def get_experiment(model_id: str, tenant: str = Depends(get_tenant)):
+        """How this model was chosen: the split, every candidate tried and its scores, the
+        reasons for the winner, the test-set result and the promotion gate."""
+        _, prefix = trained_model(model_id, tenant)
+        exp = experiments.get_for_model(tenant, model_id, prefix)
+        if exp is None:
+            raise HTTPException(404, "no experiment recorded for this model")
+        return exp
+
     @app.post("/models/{model_id}/predict")
     def predict(model_id: str, req: PredictRequest, tenant: str = Depends(get_tenant)):
         meta, prefix = trained_model(model_id, tenant)
+        if meta.get("task_type") == "forecast":
+            fc = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib"))).forecast()
+            fc["ds"] = fc["ds"].dt.strftime("%Y-%m-%d")
+            return {"model_id": model_id, "forecast": fc.to_dict(orient="records")}
         features = meta["numeric_features"] + meta["categorical_features"]
         df = pd.DataFrame(req.rows)
         if not set(features) & set(df.columns):

@@ -30,6 +30,7 @@ class TaskSpec(BaseModel):
     label_recipe: RecipeRef | None = None  # ...a registered recipe that derives the label
     time_column: str | None = None
     entity_column: str | None = None
+    amount_column: str | None = None  # optional: money per row, for customer (RFM) features
     series_id: str | None = None  # forecasting: one series per value of this column
     horizon: int | None = Field(default=None, ge=1, le=366)
     freq: Freq | None = None
@@ -69,7 +70,7 @@ def required_columns(spec: TaskSpec) -> dict[str, str]:
     roles: dict[str, str] = {}
     if spec.target:
         roles[spec.target] = "target"
-    for role in ("time_column", "entity_column", "series_id"):
+    for role in ("time_column", "entity_column", "series_id", "amount_column"):
         if getattr(spec, role):
             roles[getattr(spec, role)] = role
     if spec.label_recipe and spec.label_recipe.id in RECIPES:
@@ -121,6 +122,7 @@ def validate_task_spec(
             bad(role, "wrong_kind", f"'{name}' is {kind[name]}; {what}")
 
     check_role("time_column", {"datetime"}, "the time column must hold dates")
+    check_role("amount_column", {"numeric"}, "the amount column must hold numbers")
     check_role("series_id", {"categorical", "boolean", "numeric"}, "cannot identify series")
     names = [n for n in (spec.target, spec.time_column, spec.entity_column, spec.series_id) if n]
     if len(names) != len(set(names)):

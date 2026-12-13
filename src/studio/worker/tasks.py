@@ -15,7 +15,11 @@ from typing import Any
 import joblib
 
 from studio.datasets import DatasetRepo, read_dataset, read_dataset_frame
-from studio.ml.train import TrainingError, train_model
+from studio.experiments import ExperimentRepo
+from studio.ml.automl import run_experiment
+from studio.ml.automl.run import spec_from_legacy
+from studio.ml.taskspec import TaskSpec
+from studio.ml.train import TrainingError
 from studio.quality import build_report
 from studio.storage.base import IntegrityError, ObjectNotFound, StoredObject
 from studio.storage.objects import ObjectStore
@@ -48,7 +52,19 @@ class TaskContext:
         return self.store.put(f"{self.prefix}/{name}", data)
 
 
+def _scalars(d: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in d.items() if isinstance(v, (int, float)) and v is not None}
+
+
 def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
+    """Train by running the AutoML engine: several candidates, tuned and compared on the
+    training data, then one look at an untouched test set and a promotion gate.
+
+    payload: dataset_id, model_id and either a ``task_spec`` or the older target + task
+    ("classification" | "regression"). Everything about the run is written to the
+    experiments tables; the winning model and its metadata go to this attempt's prefix.
+    A retried job starts again from scratch.
+    """
     ctx.progress(5, "loading dataset")
     row = ctx.datasets.get(ctx.tenant_id, payload["dataset_id"])
     if row is None:
@@ -59,17 +75,56 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
         # Retrying would read the same bad bytes.
         raise PermanentTaskError(f"dataset file failed verification: {exc}") from exc
 
-    ctx.progress(20, "training model")
     try:
-        pipe, info = train_model(df, payload["target"], payload["task"])
-    except TrainingError as exc:
+        if payload.get("task_spec"):
+            spec = TaskSpec.model_validate(payload["task_spec"])
+        else:
+            spec = spec_from_legacy(df, payload["target"], payload["task"])
+        legacy = "regression" if spec.task == "regression" else "classification"
+        report = ctx.datasets.get_report(
+            ctx.tenant_id, payload["dataset_id"], spec.target, legacy
+        ) or ctx.datasets.get_report(ctx.tenant_id, payload["dataset_id"], None, None)
+        excluded = (report or {}).get("excluded_columns") or {}
+        # The target can never be excluded from itself; the time/entity columns are handled
+        # by the engine.
+        outcome = run_experiment(df, spec, excluded=excluded, progress=ctx.progress)
+    except (TrainingError, ValueError) as exc:
         raise PermanentTaskError(str(exc)) from exc
 
-    ctx.progress(90, "saving model")
+    ctx.progress(95, "saving model and experiment")
     buf = io.BytesIO()
-    joblib.dump(pipe, buf)
+    joblib.dump(outcome.model, buf)
     ctx.save("model.joblib", buf.getvalue())
-    meta = {"dataset_id": payload["dataset_id"], **info}
+    cfg = outcome.feature_config
+    numeric = list(cfg.get("numeric", []))
+    experiment_id = ExperimentRepo(ctx.datasets.dsn).save(
+        tenant_id=ctx.tenant_id,
+        job_id=ctx.job_id,
+        attempt=ctx.attempt,
+        model_id=payload["model_id"],
+        dataset_id=payload["dataset_id"],
+        output_key=ctx.prefix,
+        outcome=outcome,
+        task_spec=spec.model_dump(mode="json"),
+        intent_id=payload.get("intent_id"),
+    )
+    meta = {
+        "dataset_id": payload["dataset_id"],
+        "target": spec.target,
+        "task": "regression" if spec.task in ("regression", "forecast") else "classification",
+        "task_type": spec.task,
+        "task_spec": spec.model_dump(mode="json"),
+        "numeric_features": numeric,
+        "categorical_features": [c for c in outcome.input_columns if c not in numeric],
+        "n_train": outcome.split.get("n_train"),
+        "n_test": outcome.split.get("n_test"),
+        "metrics": _scalars(outcome.test_metrics),
+        "primary_metric": outcome.primary_metric,
+        "algorithm": outcome.winner,
+        "classes": outcome.classes,
+        "gate": {"passed": outcome.gate["passed"], "checks": outcome.gate["checks"]},
+        "experiment_id": experiment_id,
+    }
     ctx.save("meta.json", json.dumps(meta).encode())  # last: it marks the attempt complete
 
 
