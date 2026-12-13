@@ -4,7 +4,7 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 2 (training runs as background jobs on a Postgres queue). See `docs/architecture-spikes-report.md` for the
+> Status: Phase 3 (hash-verified, tenant-prefixed storage; validated Parquet datasets). See `docs/architecture-spikes-report.md` for the
 > evidence behind the architecture decisions.
 
 ## Quick start
@@ -41,9 +41,19 @@ on the attempt number, and each attempt writes to its own folder, so a slow or r
 attempt can never overwrite the winner. Poll `GET /jobs/{id}`; cancel with
 `POST /jobs/{id}/cancel`.
 
+## Storage and datasets
+
+All files are objects under `tenants/<tenant>/...`, written atomically through a
+`StorageBackend` interface (local disk today; the in-memory backend passes the same
+contract tests, and Garage/S3 would slot in). Every object's SHA-256 is recorded in
+Postgres and **verified on every read**, so a modified model or dataset file is refused
+before it is loaded. Uploaded CSVs are validated strictly, converted to Parquet with
+Polars, and profiled (types, nulls, uniques, data-quality warnings).
+Details: `docs/decisions/0003-storage-and-datasets.md`.
+
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `signer`, `inference`)
+- `src/studio/` application code (`api`, `worker`, `storage`, `datasets.py`, `ml`; `signer` and `inference` come later)
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log

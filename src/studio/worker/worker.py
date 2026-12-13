@@ -8,19 +8,21 @@ status into a queue state change. All CPU-heavy work stays in the child, so a
 
 import logging
 import os
-import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from studio.storage.local import LocalStore, attempt_key
+from studio.storage.keys import attempt_prefix
+from studio.storage.objects import ObjectStore
 from studio.worker.child import EXIT_PERMANENT
 from studio.worker.queue import Queue
+from studio.worker.tasks import job_tenant
 
 log = logging.getLogger("studio.worker")
 
@@ -29,8 +31,10 @@ class Worker:
     def __init__(
         self,
         queue: Queue,
-        store: LocalStore,
+        store: ObjectStore,
         *,
+        child_env: dict[str, str] | None = None,
+        default_tenant: str = "default",
         worker_id: str | None = None,
         heartbeat_interval: float = 5,
         stale_seconds: float = 30,
@@ -39,6 +43,8 @@ class Worker:
         cancel_grace: float = 10,
     ):
         self.queue, self.store = queue, store
+        self.child_env = child_env or {}
+        self.default_tenant = default_tenant
         self.worker_id = worker_id or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:4]}"
         self.heartbeat_interval = heartbeat_interval
         self.stale_seconds = stale_seconds
@@ -63,7 +69,17 @@ class Worker:
         """Requeue jobs whose worker died, and delete the dead attempts' leftovers."""
         for job_id, attempt in self.queue.requeue_stalled(self.stale_seconds):
             log.warning("job %s attempt %s stalled; requeued or failed", job_id, attempt)
-            shutil.rmtree(self.store.attempt_dir(job_id, attempt), ignore_errors=True)
+            job = self.queue.get_job(job_id)
+            if job:
+                tenant = job_tenant(job["payload"], self.default_tenant)
+                self._cleanup(attempt_prefix(tenant, job_id, attempt))
+
+    def _cleanup(self, prefix: str) -> None:
+        """Remove an abandoned attempt's output. Failure to clean up is logged, never fatal."""
+        try:
+            self.store.delete_prefix(prefix)
+        except Exception:
+            log.exception("could not clean up %s", prefix)
 
     def run_once(self) -> bool:
         """Claim and fully process one job. Returns False if the queue was empty."""
@@ -82,55 +98,57 @@ class Worker:
     def _child_env(self) -> dict[str, str]:
         env = dict(os.environ)
         env["STUDIO_DATABASE_URL"] = self.queue.dsn
-        env["STUDIO_STORAGE_DIR"] = str(self.store.root)
+        env.update(self.child_env)
         return env
 
     def _process(self, job: dict[str, Any]) -> None:
         job_id, attempt = job["id"], job["attempts"]
-        out_dir = self.store.attempt_dir(job_id, attempt)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        log_path = out_dir / "child.log"
+        tenant = job_tenant(job["payload"], self.default_tenant)
+        prefix = attempt_prefix(tenant, job_id, attempt)
         log.info("job %s attempt %s/%s started", job_id, attempt, job["max_attempts"])
 
-        with open(log_path, "wb") as logfile:
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "studio.worker.child",
-                    "--job-id",
-                    str(job_id),
-                    "--attempt",
-                    str(attempt),
-                ],
-                env=self._child_env(),
-                stdout=logfile,
-                stderr=subprocess.STDOUT,
-            )
-            outcome = self._supervise(job_id, attempt, proc)
+        # The child's console output goes to local scratch space, never into storage.
+        with tempfile.TemporaryDirectory(prefix=f"job{job_id}-") as scratch:
+            log_path = Path(scratch) / "child.log"
+            with open(log_path, "wb") as logfile:
+                proc = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "studio.worker.child",
+                        "--job-id",
+                        str(job_id),
+                        "--attempt",
+                        str(attempt),
+                    ],
+                    env=self._child_env(),
+                    stdout=logfile,
+                    stderr=subprocess.STDOUT,
+                )
+                outcome = self._supervise(job_id, attempt, proc)
+            message = self._failure_message(proc.returncode, log_path) if proc.returncode else ""
 
         if outcome == "lost":
             # Someone else owns the job now; touch nothing in the database.
-            shutil.rmtree(out_dir, ignore_errors=True)
+            self._cleanup(prefix)
             return
         if outcome == "cancelled":
             self.queue.mark_cancelled(job_id, attempt)
-            shutil.rmtree(out_dir, ignore_errors=True)
+            self._cleanup(prefix)
             return
 
         rc = proc.returncode
         if rc == 0:
-            if self.queue.complete(job_id, attempt, attempt_key(job_id, attempt)):
+            if self.queue.complete(job_id, attempt, prefix):
                 log.info("job %s attempt %s done", job_id, attempt)
             else:
                 log.warning("job %s attempt %s finished late; result discarded", job_id, attempt)
-                shutil.rmtree(out_dir, ignore_errors=True)
+                self._cleanup(prefix)
             return
 
-        message = self._failure_message(rc, log_path)
         new_status = self.queue.fail(job_id, attempt, message, retryable=rc != EXIT_PERMANENT)
         log.warning("job %s attempt %s failed (%s) -> %s", job_id, attempt, message, new_status)
-        shutil.rmtree(out_dir, ignore_errors=True)
+        self._cleanup(prefix)
 
     def _supervise(self, job_id: int, attempt: int, proc: subprocess.Popen) -> str:
         """Heartbeat and watch for cancel until the child exits. Returns

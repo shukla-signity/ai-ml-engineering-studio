@@ -31,6 +31,7 @@ def train_model(df: pd.DataFrame, target: str, task: Task) -> tuple[Pipeline, di
         raise TrainingError(f"need at least {MIN_ROWS} rows with a target value, got {len(df)}")
 
     X, y = df.drop(columns=[target]), df[target]
+    X = X.dropna(axis=1, how="all")  # an entirely empty column carries no information
     if X.shape[1] == 0:
         raise TrainingError("dataset has no feature columns besides the target")
 

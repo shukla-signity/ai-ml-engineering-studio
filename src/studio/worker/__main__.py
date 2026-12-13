@@ -5,7 +5,7 @@ import signal
 import threading
 
 from studio.config import get_settings
-from studio.storage.local import LocalStore
+from studio.storage.factory import build_store
 from studio.worker.queue import Queue
 from studio.worker.worker import Worker
 
@@ -15,7 +15,9 @@ def main() -> None:
     s = get_settings()
     worker = Worker(
         Queue(s.database_url),
-        LocalStore(s.storage_dir),
+        build_store(s),
+        child_env={"STUDIO_DATABASE_URL": s.database_url, "STUDIO_STORAGE_DIR": s.storage_dir},
+        default_tenant=s.default_tenant,
         heartbeat_interval=s.worker_heartbeat_interval,
         stale_seconds=s.worker_stale_seconds,
         sweep_interval=s.worker_sweep_interval,
