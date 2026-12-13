@@ -263,3 +263,66 @@ def test_a_tampered_dataset_fails_training_without_retries(client, worker, stora
     job = client.get(f"/jobs/{job_id}").json()
     assert job["status"] == "failed" and job["attempts"] == 1
     assert "verification" in job["error"]
+
+
+# ---- experiments (Phase 5C) -------------------------------------------------------
+
+
+def test_training_records_an_experiment_with_every_candidate(client, worker):
+    ds = upload(client).json()
+    model_id = start_training(client, ds).json()["model_id"]
+    worker.run_once()
+
+    model = client.get(f"/models/{model_id}").json()
+    assert model["gate"]["passed"] and model["algorithm"] != "baseline"
+
+    exp = client.get(f"/models/{model_id}/experiment")
+    assert exp.status_code == 200, exp.text
+    exp = exp.json()
+    assert exp["winner"] == model["algorithm"] and exp["gate_passed"]
+    assert exp["seed"] == 42 and exp["primary_metric"] == "mae"
+    assert exp["task_spec"]["target"] == "spend"
+    by_id = {c["algorithm"]: c for c in exp["candidates"]}
+    assert {"baseline", "linear", "lightgbm"} <= set(by_id)
+    assert by_id[model["algorithm"]]["selected"]
+    assert exp["candidates"][0]["selected"]  # the chosen model is listed first
+    assert exp["test_metrics"]["mae"] < exp["baseline_test_metrics"]["mae"]
+
+
+def test_train_with_a_task_spec(client, worker):
+    ds = upload(client).json()
+    r = client.post(
+        "/models/train",
+        json={"dataset_id": ds["dataset_id"],
+              "task_spec": {"task": "regression", "target": "spend"}},
+    )  # fmt: skip
+    assert r.status_code == 202, r.text
+    worker.run_once()
+    meta = client.get(f"/models/{r.json()['model_id']}").json()
+    assert meta["task_type"] == "regression" and meta["task_spec"]["source"] == "form"
+
+
+def test_an_invalid_task_spec_is_refused_with_the_issues(client):
+    ds = upload(client).json()
+    r = client.post(
+        "/models/train",
+        json={"dataset_id": ds["dataset_id"],
+              "task_spec": {"task": "regression", "target": "nope"}},
+    )  # fmt: skip
+    assert r.status_code == 422
+    assert r.json()["detail"][0]["code"] == "missing_column"
+
+
+def test_train_request_needs_exactly_one_form(client):
+    ds = upload(client).json()["dataset_id"]
+    both = {"dataset_id": ds, "target": "spend", "task": "regression",
+            "task_spec": {"task": "regression", "target": "spend"}}  # fmt: skip
+    assert client.post("/models/train", json=both).status_code == 422
+    assert client.post("/models/train", json={"dataset_id": ds}).status_code == 422
+
+
+def test_another_tenant_cannot_read_an_experiment(client, other_client, worker):
+    ds = upload(client).json()
+    model_id = start_training(client, ds).json()["model_id"]
+    worker.run_once()
+    assert other_client.get(f"/models/{model_id}/experiment").status_code == 404
