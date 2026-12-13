@@ -3,6 +3,8 @@ platform-wide admin role for an attacker to steal.
 
     python -m studio.admin create-tenant acme --email owner@acme.com [--name "Acme Ltd"]
     python -m studio.admin set-limits acme --max-concurrent 4 --max-queued 100
+    python -m studio.admin new-secrets-key        # a master key for STUDIO_SECRETS_KEY
+    python -m studio.admin reencrypt-secrets      # after rotating that key (see ADR 0009)
 
 The owner's API key is printed once. It is not recoverable: if it is lost, the owner
 (or any admin of that tenant) issues a new one.
@@ -16,6 +18,8 @@ import psycopg
 from studio import db
 from studio.auth import AuthError, AuthRepo
 from studio.config import get_settings
+from studio.llm.config import LLMConfigManager, SecretsNotConfigured
+from studio.llm.crypto import SecretsError, generate_master_key
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,7 +38,15 @@ def main(argv: list[str] | None = None) -> int:
     lim.add_argument("--max-concurrent", type=int)
     lim.add_argument("--max-queued", type=int)
 
+    sub.add_parser("new-secrets-key", help="print a new master key for encrypting AI provider keys")
+    sub.add_parser(
+        "reencrypt-secrets", help="re-encrypt stored AI provider keys with the current master key"
+    )
+
     args = ap.parse_args(argv)
+    if args.cmd == "new-secrets-key":
+        print(generate_master_key())
+        return 0
     settings = get_settings()
     db.upgrade(settings.database_url)
     repo = AuthRepo(settings.database_url)
@@ -49,6 +61,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"created tenant '{args.tenant_id}' with owner {user['email']}")
             print(f"API key (shown once, store it safely):\n  {key.plaintext}")
+        elif args.cmd == "reencrypt-secrets":
+            changed = LLMConfigManager(settings.database_url, settings).reencrypt_all()
+            version = settings.secrets_key_version
+            print(f"re-encrypted {changed} credential(s) with key version {version}")
         else:
             with psycopg.connect(settings.database_url, autocommit=True) as conn:
                 n = conn.execute(
@@ -60,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             if n == 0:
                 raise AuthError(f"no tenant '{args.tenant_id}'")
             print("limits updated")
-    except (AuthError, psycopg.errors.CheckViolation) as exc:
+    except (AuthError, SecretsError, SecretsNotConfigured, psycopg.errors.CheckViolation) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0

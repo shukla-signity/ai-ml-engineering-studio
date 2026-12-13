@@ -4,8 +4,9 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 5A (dataset quality report) on top of Phase 4 (API-key auth, tenants and
-> roles, per-tenant job limits). See `docs/architecture-spikes-report.md` for the evidence
+> Status: Phase 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
+> features, AutoML with experiment tracking) and Phase 4 (API-key auth, tenants and roles,
+> per-tenant job limits). See `docs/architecture-spikes-report.md` for the evidence
 > behind the architecture decisions.
 
 ## Quick start
@@ -48,6 +49,16 @@ there is no opaque score. Columns that would hurt training (constant, identifier
 nearly empty, leaking the target) are listed in `excluded_columns`. Details:
 `docs/decisions/0005-dataset-quality-report.md`.
 
+## AI provider (optional)
+
+Admins can connect an AI provider (Anthropic Claude, Google Gemini, xAI Grok, OpenRouter or a
+local Ollama) in the UI under *Settings: AI provider*, or through `/llm/...`. Each workspace
+brings its own key; keys are encrypted at rest with `STUDIO_SECRETS_KEY` (create one with
+`python -m studio.admin new-secrets-key` and put it in `.env`) and are never shown again, only
+their last four characters. The provider will only ever see column names and summary statistics,
+never rows, and only proposes; AutoML still picks the model and you confirm. Details:
+`docs/decisions/0008-llm-provider-layer.md`, `0009-credential-encryption.md`.
+
 ## How jobs work
 
 `POST /models/train` returns `202` with a `job_id`. A worker claims the job with
@@ -69,7 +80,7 @@ Details: `docs/decisions/0003-storage-and-datasets.md`.
 
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `ml`; `signer` and `inference` come later)
+- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `ml`, `llm`, `ui`; `signer` and `inference` come later)
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log

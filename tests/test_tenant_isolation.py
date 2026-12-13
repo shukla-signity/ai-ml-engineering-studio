@@ -44,6 +44,9 @@ def world(app, auth, worker):
     ).json()
     member = a.post("/users", json={"email": "m@acme.example.com", "role": "member"}).json()
     key = a.post("/keys", json={"name": "ci"}).json()
+    cred = a.post(
+        "/llm/credentials", json={"provider": "anthropic", "api_key": "sk-acme-secret-0123456789"}
+    ).json()
     return {
         "a": a,
         "g": g,
@@ -55,6 +58,8 @@ def world(app, auth, worker):
         "queued_job": queued["job_id"],
         "member": member["user_id"],
         "key": key["key_id"],
+        "cred": cred["credential_id"],
+        "feature": "intent",
     }
 
 
@@ -85,6 +90,20 @@ ATTACKS = [
     ("POST", "/models/{model}/predict", {"rows": [{"age": 40, "city": "a"}]}),
     ("DELETE", "/users/{member}", None),
     ("DELETE", "/keys/{key}", None),
+    ("PUT", "/llm/credentials/{cred}", {"api_key": "sk-globex-attempt-0123456789"}),
+    ("DELETE", "/llm/credentials/{cred}", None),
+    ("GET", "/llm/credentials/{cred}/models", None),
+    ("POST", "/llm/credentials/{cred}/test", {"model": "m"}),
+    ("PUT", "/llm/active/{feature}", {"credential_id": "{cred}", "model": "m"}),
+    (
+        "PUT",
+        "/llm/active/{feature}",
+        {
+            "credential_id": "{cred}",
+            "model": "m",
+            "fallbacks": [{"credential_id": "{cred}", "model": "n"}],
+        },
+    ),
 ]
 
 # Endpoints that take no resource id: they are scoped by the key alone. Each is checked
@@ -97,6 +116,12 @@ OWN_SCOPE = {
     ("GET", "/keys"),
     ("POST", "/keys"),
     ("POST", "/datasets"),
+    ("GET", "/llm/providers"),
+    ("GET", "/llm/credentials"),
+    ("POST", "/llm/credentials"),
+    ("GET", "/llm/active"),
+    ("DELETE", "/llm/active/{feature}"),
+    ("GET", "/llm/audit"),
 }
 
 
@@ -144,6 +169,8 @@ GHOSTS = [
     ("GET", "/models/{model}"),
     ("DELETE", "/users/{member}"),
     ("DELETE", "/keys/{key}"),
+    ("DELETE", "/llm/credentials/{cred}"),
+    ("GET", "/llm/credentials/{cred}/models"),
 ]
 
 
@@ -155,12 +182,31 @@ def test_another_tenants_resource_looks_exactly_like_a_missing_one(world, method
         "model": "0" * 32,
         "member": "0" * 32,
         "key": "0" * 32,
+        "cred": "0" * 32,
+        "feature": "intent",
         "job": 999999,
         "queued_job": 999999,
     }
     real = world["g"].request(method, fill(path, world))
     ghost = world["g"].request(method, fill(path, nothing))
     assert (real.status_code, real.json()) == (ghost.status_code, ghost.json())
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("PUT", "/llm/credentials/{cred}", {"api_key": "sk-globex-attempt-0123456789"}),
+        ("POST", "/llm/credentials/{cred}/test", {"model": "m"}),
+        ("PUT", "/llm/active/{feature}", {"credential_id": "{cred}", "model": "m"}),
+    ],
+)
+def test_another_tenants_credential_looks_exactly_like_a_missing_one(world, method, path, body):
+    nothing = {"cred": "0" * 32, "feature": "intent"}
+    real = world["g"].request(method, fill(path, world), json=fill(body, world))
+    ghost = world["g"].request(method, fill(path, nothing), json=fill(body, nothing))
+    assert (
+        (real.status_code, real.json()) == (ghost.status_code, ghost.json()) == (404, real.json())
+    )
 
 
 def test_acme_is_unaffected_by_globexs_attempts(world):
@@ -176,6 +222,9 @@ def test_acme_is_unaffected_by_globexs_attempts(world):
     still = {k["key_id"]: k["revoked"] for k in a.get("/keys").json()}
     assert still[world["key"]] is False  # globex could not revoke acme's key
     assert a.get("/me").status_code == 200
+    creds = a.get("/llm/credentials").json()
+    assert [c["credential_id"] for c in creds] == [world["cred"]]  # not rotated or removed
+    assert creds[0]["key_hint"] == "6789"
 
 
 def test_listings_only_ever_show_the_callers_own_data(world):
@@ -187,6 +236,8 @@ def test_listings_only_ever_show_the_callers_own_data(world):
     csv = make_df().to_csv(index=False).encode()
     mine = g.post("/datasets", files={"file": ("d.csv", io.BytesIO(csv), "text/csv")}).json()
     assert world["a"].get(f"/datasets/{mine['dataset_id']}").status_code == 404
+    assert g.get("/llm/credentials").json() == [] and g.get("/llm/audit").json() == []
+    assert g.get("/llm/active").json() == {"intent": None}
 
 
 def test_a_removed_users_key_is_useless_even_with_a_valid_id(world):

@@ -22,14 +22,28 @@ from typing import Any
 import joblib
 import pandas as pd
 from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 import studio
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
 from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
 from studio.experiments import ExperimentRepo
+from studio.llm import redact
+from studio.llm.base import LLMError
+from studio.llm.config import (
+    ConfigError,
+    LLMConfigManager,
+    LLMCredentialInvalid,
+    LLMNotConfigured,
+    NotFound,
+    SecretsNotConfigured,
+)
+from studio.llm.crypto import SecretsError
+from studio.llm.providers import PROVIDERS
 from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
 from studio.storage.base import IntegrityError
@@ -71,6 +85,31 @@ class TrainRequest(BaseModel):
         if self.task_spec is None and (self.target is None or self.task is None):
             raise ValueError("give task_spec, or both target and task")
         return self
+
+
+class NewCredentialRequest(BaseModel):
+    provider: str = Field(max_length=40)
+    api_key: SecretStr | None = Field(default=None, max_length=600)  # not needed for Ollama
+    label: str = Field(default="", max_length=100)
+
+
+class RotateCredentialRequest(BaseModel):
+    api_key: SecretStr = Field(max_length=600)
+
+
+class TestConnectionRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+
+
+class FallbackRequest(BaseModel):
+    credential_id: str = Field(max_length=64)
+    model: str = Field(min_length=1, max_length=200)
+
+
+class ActivateRequest(BaseModel):
+    credential_id: str = Field(max_length=64)
+    model: str = Field(min_length=1, max_length=200)
+    fallbacks: list[FallbackRequest] = Field(default_factory=list, max_length=3)
 
 
 class AnalyzeRequest(BaseModel):
@@ -120,7 +159,24 @@ def _quality_payload(dataset_id: str, target: str | None, task: str | None) -> d
     return {"dataset_id": dataset_id, "target": target, "task": task}
 
 
-def create_app(storage_dir: str | Path | None = None, database_url: str | None = None) -> FastAPI:
+LLM_STATUS = {
+    "provider_auth": 400,
+    "model_not_found": 400,
+    "invalid_response": 502,
+    "bad_request": 400,
+    "rate_limited": 429,
+    "timeout": 504,
+    "provider_unavailable": 502,
+}
+
+
+def create_app(
+    storage_dir: str | Path | None = None,
+    database_url: str | None = None,
+    llm_transport: Any = None,
+) -> FastAPI:
+    """``llm_transport`` lets tests replace the network used to reach AI providers."""
+    redact.install()
     settings = get_settings()
     dsn = database_url or settings.database_url
     app = FastAPI(title="AI/ML Engineering Studio", version=studio.__version__)
@@ -129,6 +185,7 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
     experiments = ExperimentRepo(dsn)
     queue = Queue(dsn)
     auth = AuthRepo(dsn)
+    llm = LLMConfigManager(dsn, settings, llm_transport)
 
     def current_principal(authorization: str | None = Header(default=None)) -> Principal:
         """Authenticate the request. Every failure is the same 401, so a caller can't
@@ -154,8 +211,57 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         return JSONResponse(status_code=422, content={"detail": str(exc)})
 
     @app.exception_handler(Forbidden)
-    def _forbidden(_, exc: PermissionError):
+    def _forbidden(_, exc: Forbidden):
         return JSONResponse(status_code=403, content={"detail": str(exc)})
+
+    @app.exception_handler(RequestValidationError)
+    def _invalid_request(_, exc: RequestValidationError):
+        # FastAPI's default echoes each offending value back, which would put a pasted API key
+        # into a 422 body (and from there into logs). Keep where and why, drop the value.
+        errors = [{k: v for k, v in e.items() if k not in ("input", "ctx", "url")}
+                  for e in exc.errors()]  # fmt: skip
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @app.exception_handler(ConfigError)
+    def _config_error(_, exc: ConfigError):
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(NotFound)
+    def _llm_not_found(_, exc: NotFound):
+        return JSONResponse(status_code=404, content={"detail": "not found"})
+
+    @app.exception_handler(SecretsNotConfigured)
+    def _no_secrets_key(_, exc: SecretsNotConfigured):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": "AI provider settings are unavailable: the server has no "
+                "STUDIO_SECRETS_KEY. Ask the operator to set one.",
+                "code": exc.code,
+            },
+        )
+
+    @app.exception_handler(SecretsError)
+    def _secrets_error(_, exc: SecretsError):
+        log.error("secrets error: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "a stored credential could not be decrypted", "code": "decrypt"},
+        )
+
+    @app.exception_handler(LLMNotConfigured)
+    @app.exception_handler(LLMCredentialInvalid)
+    def _llm_unavailable(_, exc: LLMNotConfigured | LLMCredentialInvalid):
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": exc.code})
+
+    @app.exception_handler(LLMError)
+    def _llm_error(_, exc: LLMError):
+        headers = {"Retry-After": str(int(exc.retry_after))} if exc.retry_after else None
+        return JSONResponse(
+            status_code=LLM_STATUS.get(exc.code, 502),
+            content={"detail": str(exc), "code": exc.code},
+            headers=headers,
+        )
 
     @app.exception_handler(InvalidIdError)
     def _bad_id(_, exc: InvalidIdError):
@@ -438,5 +544,76 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         pipe = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib")))
         preds = pipe.predict(df)
         return {"model_id": model_id, "predictions": preds.tolist()}
+
+    # ---- AI providers (Settings) -----------------------------------------
+    # Admins manage credentials; any member may see which provider and model are in use.
+    # Keys are write-only: no response ever contains one, only the last four characters.
+
+    @app.get("/llm/providers")
+    def llm_providers(_: Principal = Depends(current_principal)):
+        return {
+            "providers": [
+                {
+                    "id": p.id,
+                    "label": p.label,
+                    "needs_key": p.needs_key,
+                    "note": p.note,
+                    "structured_output": "json_schema" if p.supports_json_schema else "json_mode",
+                }
+                for p in PROVIDERS.values()
+            ],
+            "encryption_ready": llm.secrets_ready,
+        }
+
+    @app.get("/llm/credentials")
+    def llm_credentials(p: Principal = Depends(require_admin)):
+        return llm.list_credentials(p.tenant_id)
+
+    @app.post("/llm/credentials", status_code=201)
+    def llm_add_credential(req: NewCredentialRequest, p: Principal = Depends(require_admin)):
+        key = req.api_key.get_secret_value() if req.api_key else None
+        return llm.create_credential(p, req.provider, key, req.label)
+
+    @app.put("/llm/credentials/{credential_id}")
+    def llm_rotate_credential(
+        credential_id: str, req: RotateCredentialRequest, p: Principal = Depends(require_admin)
+    ):
+        return llm.rotate_credential(p, credential_id, req.api_key.get_secret_value())
+
+    @app.delete("/llm/credentials/{credential_id}")
+    def llm_remove_credential(credential_id: str, p: Principal = Depends(require_admin)):
+        return llm.remove_credential(p, credential_id)
+
+    @app.get("/llm/credentials/{credential_id}/models")
+    def llm_models(credential_id: str, p: Principal = Depends(require_admin)):
+        return {"models": llm.list_models(p.tenant_id, credential_id)}
+
+    @app.post("/llm/credentials/{credential_id}/test")
+    def llm_test(
+        credential_id: str, req: TestConnectionRequest, p: Principal = Depends(require_admin)
+    ):
+        """Always 200 with ``ok`` and a categorised ``error_code``: a failed test is a result."""
+        return llm.test(p, credential_id, req.model).view()
+
+    @app.get("/llm/active")
+    def llm_active(p: Principal = Depends(current_principal)):
+        return llm.active(p.tenant_id)
+
+    @app.put("/llm/active/{feature}")
+    def llm_activate(feature: str, req: ActivateRequest, p: Principal = Depends(require_admin)):
+        """Tests the model (and each fallback) first; an untested model is never activated."""
+        return llm.activate(
+            p, feature, req.credential_id, req.model, [f.model_dump() for f in req.fallbacks]
+        )
+
+    @app.delete("/llm/active/{feature}")
+    def llm_deactivate(feature: str, p: Principal = Depends(require_admin)):
+        if not llm.deactivate(p, feature):
+            raise HTTPException(404, "nothing is active for this feature")
+        return {"feature": feature, "active": False}
+
+    @app.get("/llm/audit")
+    def llm_audit(limit: int = 100, p: Principal = Depends(require_admin)):
+        return llm.audit_log(p.tenant_id, limit)
 
     return app
