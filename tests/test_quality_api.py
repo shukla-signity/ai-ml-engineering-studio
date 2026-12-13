@@ -305,3 +305,18 @@ def test_deleting_a_dataset_deletes_its_reports(client, worker, clean_db):
     with psycopg.connect(clean_db, autocommit=True) as conn:
         conn.execute("DELETE FROM datasets WHERE id = %s", (ds["dataset_id"],))
         assert conn.execute("SELECT count(*) FROM dataset_reports").fetchone()[0] == 0
+
+
+# ---- task spec validation ----------------------------------------------------------------
+
+
+def test_validate_taskspec_endpoint(client):
+    ds = upload(client)
+    url = f"/datasets/{ds['dataset_id']}/taskspec/validate"
+    ok = client.post(url, json={"task": "regression", "target": "spend"})
+    assert ok.status_code == 200 and ok.json()["valid"] is True
+    bad = client.post(url, json={"task": "regression", "target": "city"}).json()
+    assert not bad["valid"] and bad["issues"][0]["code"] == "wrong_kind"
+    assert client.post(url, json={"task": "binary"}).status_code == 422  # no target or recipe
+    assert client.post("/datasets/nope/taskspec/validate", json={"task": "binary", "target": "x"}
+                       ).status_code == 404  # fmt: skip

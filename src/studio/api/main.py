@@ -29,6 +29,7 @@ import studio
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
 from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
+from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
 from studio.storage.base import IntegrityError
 from studio.storage.keys import InvalidIdError, check_id, new_id, tenant_key, tenant_of
@@ -326,6 +327,23 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
             body.update(progress=job["progress"] or 0, message=job["message"])
             return JSONResponse(status_code=202, content=body)
         return {**body, "status": "failed", "error": job["error"] or f"job {job['status']}"}
+
+    @app.post("/datasets/{dataset_id}/taskspec/validate")
+    def validate_spec(dataset_id: str, spec: TaskSpec, tenant: str = Depends(get_tenant)):
+        """Check a task spec against this dataset (and its quality report, if one exists).
+        Nothing is changed or queued; the problems come back in plain language."""
+        row = datasets.get(tenant, dataset_id)
+        if row is None:
+            raise HTTPException(404, "dataset not found")
+        legacy = {"binary": "classification", "multiclass": "classification",
+                  "regression": "regression"}.get(spec.task)  # fmt: skip
+        report = None
+        if spec.target and legacy:
+            report = datasets.get_report(tenant, dataset_id, spec.target, legacy)
+        report = report or datasets.get_report(tenant, dataset_id, None, None)
+        issues = validate_task_spec(spec, row["profile"], report)
+        return {"valid": not issues, "issues": [i.model_dump() for i in issues],
+                "used_report": report is not None}  # fmt: skip
 
     # ---- training jobs --------------------------------------------------
 
