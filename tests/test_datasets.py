@@ -15,8 +15,8 @@ from studio.datasets import (
     read_dataset,
     safe_name,
 )
-from studio.ml.train import train_model
 from studio.storage.keys import InvalidIdError, new_id, tenant_key
+from tests.test_train import train_model
 
 
 def make_csv(header: str, *rows: str) -> bytes:

@@ -20,6 +20,7 @@ dependencies = [
   "polars>=1.0",
   "pyarrow>=16",
   "python-multipart>=0.0.9",
+  "lightgbm>=4.3",
 ]
 
 [project.optional-dependencies]
