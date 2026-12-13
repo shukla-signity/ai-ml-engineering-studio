@@ -20,6 +20,12 @@ from studio.worker.worker import Worker
 
 TEST_DB = "studio_test"
 
+# Tests always encrypt with their own master key, never one from the developer's .env, so a
+# real key can neither be used nor leak from here. Child worker processes inherit it.
+os.environ["STUDIO_SECRETS_KEY"] = "dGVzdC1tYXN0ZXIta2V5LTMyLWJ5dGVzLWxvbmchISE="
+for _var in ("STUDIO_SECRETS_OLD_KEYS", "STUDIO_LLM_PLATFORM_DEFAULT_ENABLED"):
+    os.environ.pop(_var, None)
+
 
 def with_dbname(url: str, name: str) -> str:
     return urlsplit(url)._replace(path=f"/{name}").geturl()

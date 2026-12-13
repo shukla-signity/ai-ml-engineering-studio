@@ -1,5 +1,6 @@
 """Application settings, read from environment variables (see .env.example)."""
 
+from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +21,26 @@ class Settings(BaseSettings):
 
     # Queue a dataset quality report (no target needed) as soon as a dataset is uploaded.
     quality_on_upload: bool = True
+
+    # AI provider credentials (Phase 5G). Tenants bring their own provider keys; they are stored
+    # encrypted with this master key, which must never be put in the database or in git.
+    # Create one with `python -m studio.admin new-secrets-key`. Without it the AI provider
+    # settings are unavailable (everything else works).
+    secrets_key: SecretStr | None = None
+    secrets_key_version: int = 1
+    # Master keys that were current before a rotation, "1:<key>,2:<key>". They stay valid for
+    # reading until `python -m studio.admin reencrypt-secrets` moves rows to the current one.
+    secrets_old_keys: SecretStr = SecretStr("")
+    # Where a local Ollama listens. Operator-controlled: tenants cannot set provider URLs.
+    ollama_url: str = "http://localhost:11434/v1"
+    # An optional provider shared by every tenant that has not configured its own. Off by
+    # default, because it sends tenants' schema information to a third party they did not pick.
+    llm_platform_default_enabled: bool = False
+    llm_platform_default_provider: str = ""
+    llm_platform_default_api_key: SecretStr = SecretStr("")
+    llm_platform_default_model: str = ""
+    llm_timeout_seconds: float = 60
+    llm_max_attempts: int = 3  # per provider, for rate limits, timeouts and outages
 
     # Worker timing (seconds). Keep stale_seconds comfortably above heartbeat_interval.
     worker_heartbeat_interval: float = 5
