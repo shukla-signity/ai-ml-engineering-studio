@@ -4,8 +4,12 @@ a worker process does the training, and clients poll GET /jobs/{id}.
 Storage: every dataset and model artifact is an object under
 ``tenants/<tenant>/...``, recorded with its SHA-256 and verified on every read.
 
-Known shortcuts, each replaced in a later phase:
-every request is the default tenant, no authentication (Phase 4);
+Authentication: every endpoint except /health needs ``Authorization: Bearer <api key>``.
+The key identifies a user and therefore exactly one tenant; the tenant is never taken
+from the request body, URL or headers. A resource that belongs to another tenant is
+indistinguishable from one that doesn't exist (404).
+
+Known shortcut, replaced in a later phase:
 artifacts are hash-checked but not yet signed (Phase 6).
 """
 
@@ -17,11 +21,12 @@ from typing import Any
 
 import joblib
 import pandas as pd
-from fastapi import Depends, FastAPI, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 import studio
+from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
 from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
 from studio.ml.train import Task
@@ -38,10 +43,14 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_PREDICT_ROWS = 1000
 
 
-def get_tenant() -> str:
-    """The tenant making this request. Phase 4 replaces this with authentication;
-    everything below already takes the tenant as an explicit parameter."""
-    return get_settings().default_tenant
+class NewUserRequest(BaseModel):
+    email: str = Field(max_length=254)
+    role: Role = "member"
+
+
+class NewKeyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class TrainRequest(BaseModel):
@@ -87,6 +96,34 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
     store = ObjectStore(LocalBackend(storage_dir or settings.storage_dir), ObjectRegistry(dsn))
     datasets = DatasetRepo(dsn)
     queue = Queue(dsn)
+    auth = AuthRepo(dsn)
+
+    def current_principal(authorization: str | None = Header(default=None)) -> Principal:
+        """Authenticate the request. Every failure is the same 401, so a caller can't
+        tell a wrong key from a revoked, expired or disabled one."""
+        scheme, _, token = (authorization or "").partition(" ")
+        principal = auth.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+        if principal is None:
+            raise HTTPException(
+                401, "missing or invalid API key", headers={"WWW-Authenticate": "Bearer"}
+            )
+        return principal
+
+    def get_tenant(principal: Principal = Depends(current_principal)) -> str:
+        return principal.tenant_id
+
+    def require_admin(principal: Principal = Depends(current_principal)) -> Principal:
+        if not principal.at_least("admin"):
+            raise HTTPException(403, "this needs the admin or owner role")
+        return principal
+
+    @app.exception_handler(AuthError)
+    def _auth_error(_, exc: AuthError):
+        return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(Forbidden)
+    def _forbidden(_, exc: PermissionError):
+        return JSONResponse(status_code=403, content={"detail": str(exc)})
 
     @app.exception_handler(InvalidIdError)
     def _bad_id(_, exc: InvalidIdError):
@@ -105,8 +142,8 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
         """Resolve a model through the database: the job that finished it says where its
         files are. Returns (metadata, storage prefix). Other tenants' models do not exist."""
         check_id(model_id)
-        job = queue.find_train_job(model_id)
-        if job is None or job["payload"].get("tenant_id") != tenant:
+        job = queue.find_train_job(model_id, tenant)
+        if job is None:
             raise HTTPException(404, "model not found")
         if job["status"] != "done":
             raise HTTPException(404, f"model not ready: job {job['id']} is {job['status']}")
@@ -119,6 +156,63 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
     @app.get("/health")
     def health():
         return {"status": "ok", "version": studio.__version__}
+
+    # ---- who am I, users, API keys ---------------------------------------
+
+    def _user_view(u: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "user_id": u["id"],
+            "email": u["email"],
+            "role": u["role"],
+            "disabled": u["disabled_at"] is not None,
+        }
+
+    def _key_view(k: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "key_id": k["id"],
+            "user_id": k["user_id"],
+            "email": k["email"],
+            "name": k["name"],
+            "created_at": k["created_at"].isoformat(),
+            "last_used_at": k["last_used_at"].isoformat() if k["last_used_at"] else None,
+            "expires_at": k["expires_at"].isoformat() if k["expires_at"] else None,
+            "revoked": k["revoked_at"] is not None,
+        }
+
+    @app.get("/me")
+    def me(p: Principal = Depends(current_principal)):
+        return {"tenant": p.tenant_id, "user_id": p.user_id, "email": p.email, "role": p.role}
+
+    @app.get("/users")
+    def list_users(p: Principal = Depends(require_admin)):
+        return [_user_view(u) for u in auth.list_users(p.tenant_id)]
+
+    @app.post("/users", status_code=201)
+    def add_user(req: NewUserRequest, p: Principal = Depends(require_admin)):
+        user, key = auth.create_user(p, req.email, req.role)
+        # The only time this key is ever shown.
+        return {**_user_view(user), "api_key": key.plaintext, "key_id": key.key_id}
+
+    @app.delete("/users/{user_id}")
+    def remove_user(user_id: str, p: Principal = Depends(require_admin)):
+        if not auth.disable_user(p, user_id):
+            raise HTTPException(404, "user not found")
+        return {"user_id": user_id, "disabled": True}
+
+    @app.get("/keys")
+    def list_keys(p: Principal = Depends(current_principal)):
+        return [_key_view(k) for k in auth.list_keys(p)]
+
+    @app.post("/keys", status_code=201)
+    def add_key(req: NewKeyRequest, p: Principal = Depends(current_principal)):
+        key = auth.create_key(p, req.name, req.expires_in_days)
+        return {"key_id": key.key_id, "api_key": key.plaintext}  # shown once
+
+    @app.delete("/keys/{key_id}")
+    def revoke_key(key_id: str, p: Principal = Depends(current_principal)):
+        if not auth.revoke_key(p, key_id):
+            raise HTTPException(404, "key not found")
+        return {"key_id": key_id, "revoked": True}
 
     # ---- datasets -------------------------------------------------------
 
@@ -165,16 +259,20 @@ def create_app(storage_dir: str | Path | None = None, database_url: str | None =
             raise HTTPException(404, "dataset not found")
         if req.target not in [c["name"] for c in row["profile"]["columns"]]:
             raise HTTPException(422, f"target column '{req.target}' not found")
+        limit = (auth.get_tenant(tenant) or {}).get("max_queued_jobs")
+        if limit is not None and queue.active_count(tenant) >= limit:
+            raise HTTPException(
+                429, f"too many jobs queued or running ({limit}); wait for some to finish"
+            )
         model_id = new_id()
         job_id = queue.enqueue(
-            "train", {**req.model_dump(), "model_id": model_id, "tenant_id": tenant}
+            "train", {**req.model_dump(), "model_id": model_id}, tenant_id=tenant
         )
         return {"job_id": job_id, "model_id": model_id, "status": "todo"}
 
     def own_job(job_id: int, tenant: str) -> dict[str, Any]:
         job = queue.get_job(job_id)
-        owner = job and (job["payload"].get("tenant_id") or settings.default_tenant)
-        if job is None or owner != tenant:
+        if job is None or job["tenant_id"] != tenant:
             raise HTTPException(404, "job not found")
         return job
 

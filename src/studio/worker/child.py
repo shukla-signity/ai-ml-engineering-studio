@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"job {args.job_id} not found", file=sys.stderr)
         return EXIT_PERMANENT
 
-    tenant = job_tenant(job["payload"], settings.default_tenant)
+    tenant = job_tenant(job)
     prefix = attempt_prefix(tenant, args.job_id, args.attempt)
     ctx = TaskContext(
         queue, store, DatasetRepo(settings.database_url), args.job_id, args.attempt, tenant, prefix

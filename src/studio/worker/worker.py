@@ -34,7 +34,6 @@ class Worker:
         store: ObjectStore,
         *,
         child_env: dict[str, str] | None = None,
-        default_tenant: str = "default",
         worker_id: str | None = None,
         heartbeat_interval: float = 5,
         stale_seconds: float = 30,
@@ -44,7 +43,6 @@ class Worker:
     ):
         self.queue, self.store = queue, store
         self.child_env = child_env or {}
-        self.default_tenant = default_tenant
         self.worker_id = worker_id or f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:4]}"
         self.heartbeat_interval = heartbeat_interval
         self.stale_seconds = stale_seconds
@@ -71,7 +69,7 @@ class Worker:
             log.warning("job %s attempt %s stalled; requeued or failed", job_id, attempt)
             job = self.queue.get_job(job_id)
             if job:
-                tenant = job_tenant(job["payload"], self.default_tenant)
+                tenant = job_tenant(job)
                 self._cleanup(attempt_prefix(tenant, job_id, attempt))
 
     def _cleanup(self, prefix: str) -> None:
@@ -103,7 +101,7 @@ class Worker:
 
     def _process(self, job: dict[str, Any]) -> None:
         job_id, attempt = job["id"], job["attempts"]
-        tenant = job_tenant(job["payload"], self.default_tenant)
+        tenant = job_tenant(job)
         prefix = attempt_prefix(tenant, job_id, attempt)
         log.info("job %s attempt %s/%s started", job_id, attempt, job["max_attempts"])
 

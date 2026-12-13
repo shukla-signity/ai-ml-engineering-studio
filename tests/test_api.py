@@ -4,11 +4,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from studio.api import main as api
-from studio.api.main import create_app, get_tenant
+from studio.api.main import create_app
 from studio.storage.keys import attempt_prefix
+from tests.conftest import make_tenant
 from tests.test_train import make_df
 
 OTHER = "globex"
+MINE = "acme"
 
 
 @pytest.fixture
@@ -17,17 +19,25 @@ def app(clean_db, storage_root):
 
 
 @pytest.fixture
-def client(app):
-    return TestClient(app)
+def me(auth):
+    return make_tenant(auth, MINE)
 
 
 @pytest.fixture
-def other_client(clean_db, storage_root):
-    """A second server instance on the same database and storage, where every request is
-    made by a different tenant. (A separate app: dependency overrides are per-app.)"""
-    other_app = create_app(storage_root, clean_db)
-    other_app.dependency_overrides[get_tenant] = lambda: OTHER
-    return TestClient(other_app)
+def them(auth):
+    return make_tenant(auth, OTHER)
+
+
+@pytest.fixture
+def client(app, me):
+    """Requests authenticated as tenant acme's owner."""
+    return TestClient(app, headers=me.h)
+
+
+@pytest.fixture
+def other_client(app, them):
+    """Requests authenticated as tenant globex's owner, against the same server."""
+    return TestClient(app, headers=them.h)
 
 
 def upload(client, df=None, raw: bytes | None = None, name="d.csv"):
@@ -70,7 +80,7 @@ def test_upload_returns_profile_hash_and_stores_a_verified_parquet_object(client
         "spend": "float",
         "big": "boolean",
     }
-    key = f"tenants/default/datasets/{ds['dataset_id']}/data.parquet"
+    key = f"tenants/acme/datasets/{ds['dataset_id']}/data.parquet"
     assert store.registry.get(key).sha256 == ds["sha256"]
     assert store.get(key)[:4] == b"PAR1"  # a real Parquet file
     assert client.get(f"/datasets/{ds['dataset_id']}").json() == ds
@@ -94,7 +104,7 @@ def test_upload_surfaces_data_quality_warnings(client):
 def test_bad_uploads_are_400_with_a_helpful_message(client, store, raw, message):
     r = upload(client, raw=raw)
     assert r.status_code == 400 and message in r.json()["detail"]
-    assert store.backend.list_keys("tenants/default") == []  # nothing was stored
+    assert store.backend.list_keys("tenants/acme") == []  # nothing was stored
 
 
 def test_oversized_upload_is_413(client, monkeypatch):
@@ -109,7 +119,7 @@ def test_failed_db_insert_does_not_leave_an_orphan_file(client, store, monkeypat
     monkeypatch.setattr("studio.api.main.DatasetRepo.create", boom)
     with pytest.raises(RuntimeError):
         upload(client)
-    assert store.backend.list_keys("tenants/default") == []
+    assert store.backend.list_keys("tenants/acme") == []
 
 
 # ---- training and prediction ------------------------------------------------------
@@ -133,7 +143,7 @@ def test_train_is_a_background_job_then_predict(client, worker, store):
     assert model["metrics"]["r2"] > 0.8
 
     # Artifacts live in the attempt-scoped, tenant-scoped prefix, each with a recorded hash.
-    prefix = attempt_prefix("default", job_id, 1)
+    prefix = attempt_prefix("acme", job_id, 1)
     assert store.backend.list_keys(prefix) == [f"{prefix}/meta.json", f"{prefix}/model.joblib"]
     assert all(store.registry.get(k) for k in store.backend.list_keys(prefix))
 
@@ -199,7 +209,7 @@ def test_another_tenant_cannot_see_use_or_cancel_anything(client, other_client, 
     job_id, model_id = started["job_id"], started["model_id"]
     queued = start_training(client, ds).json()  # a second, still-queued job
 
-    # Everything below is a request from tenant "globex" for tenant "default"'s resources.
+    # Everything below is a request from tenant "globex" for tenant "acme"'s resources.
     assert other_client.get(f"/datasets/{ds['dataset_id']}").status_code == 404
     assert start_training(other_client, ds).status_code == 404
     assert other_client.get(f"/jobs/{job_id}").status_code == 404
@@ -216,7 +226,7 @@ def test_another_tenant_cannot_see_use_or_cancel_anything(client, other_client, 
 def test_tenants_get_separate_storage_prefixes(client, other_client, store):
     mine = upload(client).json()
     theirs = upload(other_client).json()
-    assert store.backend.exists(f"tenants/default/datasets/{mine['dataset_id']}/data.parquet")
+    assert store.backend.exists(f"tenants/acme/datasets/{mine['dataset_id']}/data.parquet")
     assert store.backend.exists(f"tenants/{OTHER}/datasets/{theirs['dataset_id']}/data.parquet")
 
 
@@ -225,7 +235,7 @@ def test_a_tampered_model_file_is_refused_and_never_loaded(
 ):
     _, started = trained(client, worker)
     job_id, model_id = started["job_id"], started["model_id"]
-    path = storage_root / attempt_prefix("default", job_id, 1) / "model.joblib"
+    path = storage_root / attempt_prefix("acme", job_id, 1) / "model.joblib"
     path.write_bytes(path.read_bytes() + b"payload")  # attacker modifies the artifact
 
     def must_not_run(*a, **k):
@@ -238,7 +248,7 @@ def test_a_tampered_model_file_is_refused_and_never_loaded(
 
 def test_a_tampered_dataset_fails_training_without_retries(client, worker, storage_root):
     ds = upload(client).json()
-    path = storage_root / f"tenants/default/datasets/{ds['dataset_id']}/data.parquet"
+    path = storage_root / f"tenants/acme/datasets/{ds['dataset_id']}/data.parquet"
     path.write_bytes(path.read_bytes()[:-8] + b"XXXXXXXX")
     job_id = start_training(client, ds).json()["job_id"]
     worker.run_once()
