@@ -65,6 +65,12 @@ def _kind(col: dict[str, Any], rep: dict[str, Any] | None) -> str:
             "datetime": "datetime"}.get(col["dtype"], "categorical")  # fmt: skip
 
 
+def column_kinds(profile: dict[str, Any], report: dict[str, Any] | None = None) -> dict[str, str]:
+    """Every column's kind (numeric, categorical, boolean, datetime), the report's view first."""
+    rep_cols = {c["name"]: c for c in (report or {}).get("columns", [])}
+    return {c["name"]: _kind(c, rep_cols.get(c["name"])) for c in profile["columns"]}
+
+
 def required_columns(spec: TaskSpec) -> dict[str, str]:
     """Every column the spec uses, mapped to its role."""
     roles: dict[str, str] = {}

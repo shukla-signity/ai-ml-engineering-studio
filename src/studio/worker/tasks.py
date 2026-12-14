@@ -14,8 +14,15 @@ from typing import Any
 
 import joblib
 
+from studio.config import get_settings
 from studio.datasets import DatasetRepo, read_dataset, read_dataset_frame
 from studio.experiments import ExperimentRepo
+from studio.intent.engine import PROMPT_VERSION, interpret, quality_blockers
+from studio.intent.repo import IntentRepo
+from studio.llm.base import LLMError
+from studio.llm.config import LLMConfigManager, LLMCredentialInvalid, LLMNotConfigured
+from studio.llm.crypto import SecretsError
+from studio.llm.service import LLMService
 from studio.ml.automl import run_experiment
 from studio.ml.automl.run import spec_from_legacy
 from studio.ml.taskspec import TaskSpec
@@ -44,6 +51,7 @@ class TaskContext:
     attempt: int
     tenant_id: str
     prefix: str  # attempt-scoped storage prefix; everything a task writes goes below it
+    llm_transport: Any = None  # tests replace the network used to reach AI providers
 
     def progress(self, percent: int, message: str) -> None:
         self.queue.set_progress(self.job_id, self.attempt, percent, message)
@@ -124,6 +132,7 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
         "classes": outcome.classes,
         "gate": {"passed": outcome.gate["passed"], "checks": outcome.gate["checks"]},
         "experiment_id": experiment_id,
+        "intent_id": payload.get("intent_id"),
     }
     ctx.save("meta.json", json.dumps(meta).encode())  # last: it marks the attempt complete
 
@@ -155,6 +164,92 @@ def quality_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     ctx.datasets.save_report(ctx.tenant_id, payload["dataset_id"], target, task, report, ctx.job_id)
 
 
+def interpret_intent_task(payload: dict[str, Any], ctx: TaskContext) -> None:
+    """One round of the intent conversation: ask the tenant's AI provider to read the request,
+    check what comes back with the backend validator, and store the decision on the intent.
+
+    payload: intent_id, round. The result is written to the ``prediction_intents`` row with a
+    compare-and-set on (status, round), so a retried, late or cancelled round changes nothing.
+    A provider failure is recorded on the intent (with a safe error code) and fails the job
+    permanently: the provider layer has already retried, and the person can press retry.
+    """
+    repo = IntentRepo(ctx.datasets.dsn)
+    intent = repo.get(ctx.tenant_id, payload["intent_id"])
+    if intent is None:
+        raise PermanentTaskError("intent not found")
+    round_ = payload["round"]
+    if intent["status"] != "interpreting" or intent["rounds"] != round_:
+        return  # cancelled, or a newer round exists: nothing to do
+    row = ctx.datasets.get(ctx.tenant_id, intent["dataset_id"])
+    if row is None:
+        repo.fail(ctx.tenant_id, intent["id"], round_, "dataset_missing", "dataset not found")
+        raise PermanentTaskError("dataset not found")
+
+    def fail(code: str, message: str) -> PermanentTaskError:
+        repo.fail(ctx.tenant_id, intent["id"], round_, code, message)
+        return PermanentTaskError(f"{code}: {message}")
+
+    ctx.progress(10, "reading your request")
+    report = ctx.datasets.get_report(ctx.tenant_id, intent["dataset_id"], None, None)
+    blocked = quality_blockers(report)
+    if blocked:  # nothing the provider says could help, so don't send the schema to it at all
+        repo.finish_round(
+            ctx.tenant_id, intent["id"], round_, status="unsupported",
+            turn={"type": "note", "status": "unsupported", "reason": blocked},
+            proposal=None, validation=[], questions=[], card=None, reason=blocked,
+            provider=None, model=None, prompt_version=None, fallback_used=False,
+        )  # fmt: skip
+        return
+    settings = get_settings()
+    service = LLMService(LLMConfigManager(ctx.datasets.dsn, settings, ctx.llm_transport))
+    try:
+        decision, proposal, result = interpret(
+            service,
+            ctx.tenant_id,
+            profile=row["profile"],
+            report=report,
+            turns=intent["turns"],
+            rounds=round_,
+        )
+    except (LLMNotConfigured, LLMCredentialInvalid) as exc:
+        raise fail(exc.code, str(exc)) from exc
+    except LLMError as exc:
+        raise fail(exc.code, str(exc)) from exc  # messages are built without provider text
+    except SecretsError as exc:
+        msg = "stored AI provider credentials could not be read"
+        raise fail("secrets_unavailable", msg) from exc
+
+    ctx.progress(90, "checking it against your data")
+    turn = {
+        "type": "proposal",
+        "round": round_,
+        "proposal": proposal.model_dump(),
+        "issues": [i.message for i in decision.issues],
+        "questions": [q.model_dump() for q in decision.questions],
+        "status": decision.status,
+        "provider": result.provider,
+        "model": result.model,
+        "prompt_version": PROMPT_VERSION,
+        "fallback_used": result.fallback_used,
+    }
+    repo.finish_round(
+        ctx.tenant_id,
+        intent["id"],
+        round_,
+        status=decision.status,
+        turn=turn,
+        proposal=proposal.model_dump(),
+        validation=[i.model_dump() for i in decision.issues],
+        questions=[q.model_dump() for q in decision.questions],
+        card=decision.card,
+        reason=decision.reason,
+        provider=result.provider,
+        model=result.model,
+        prompt_version=PROMPT_VERSION,
+        fallback_used=result.fallback_used,
+    )
+
+
 def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     """Diagnostic task for tests and failure demos.
 
@@ -176,5 +271,6 @@ def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
 TASKS: dict[str, Callable[[dict[str, Any], TaskContext], None]] = {
     "train": train_task,
     "quality": quality_task,
+    "interpret_intent": interpret_intent_task,
     "sleep": sleep_task,
 }
