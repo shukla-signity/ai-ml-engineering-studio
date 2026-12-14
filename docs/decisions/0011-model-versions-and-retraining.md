@@ -97,8 +97,9 @@ new version is a candidate scored against the champion; promoting it is a separa
   reason. The same goes for any version trained without a champion present.
 * Promoting a version does not re-compare the other candidates against it; their comparisons
   become stale and they need an override or a retrain.
-* Training rows already counted in `new rows` can include rows the champion has seen; "growth" is
-  rows in the new dataset minus rows in the old one.
+* "New rows" is simply the new dataset's row count minus the old one's. A dataset that was
+  edited or re-uploaded rather than appended can therefore look unchanged even if its content
+  differs.
 * There is no automatic retrain or auto-promotion. Drift-triggered recommendations arrive with the
   monitor in 5E; promotion stays a person's decision.
 * Dataset versions form a tree (appending to an old version makes a sibling, not a rewrite). The

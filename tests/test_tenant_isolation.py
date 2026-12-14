@@ -66,6 +66,7 @@ def world(app, auth, worker, clean_db):
         "cred": cred["credential_id"],
         "intent_id": intent["id"],
         "name": done["model_name"],
+        "version": 1,
         "feature": "intent",
     }
 
@@ -96,9 +97,9 @@ ATTACKS = [
     ("POST", "/intents/{intent_id}/cancel", None),
     ("GET", "/datasets/{ds}/lineage", None),
     ("GET", "/models/{name}/versions", None),
-    ("GET", "/models/{name}/versions/1", None),
+    ("GET", "/models/{name}/versions/{version}", None),
     ("GET", "/models/{name}/history", None),
-    ("POST", "/models/{name}/versions/1/promote", {}),
+    ("POST", "/models/{name}/versions/{version}/promote", {}),
     ("POST", "/models/{name}/rollback", {}),
     ("GET", "/models/{name}/retrain-check", None),
     ("POST", "/models/{name}/retrain", {}),

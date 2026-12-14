@@ -111,11 +111,12 @@ class ExperimentRepo:
         exp["candidates"] = cands
         return exp
 
-    def task_spec(self, tenant_id: str, experiment_id: int) -> dict[str, Any] | None:
-        """The task spec an experiment was run with (what a retrain starts from)."""
+    def task_spec(self, tenant_id: str, model_id: str) -> dict[str, Any] | None:
+        """The task spec a model was trained with (what a retrain starts from)."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT task_spec FROM experiments WHERE tenant_id = %s AND id = %s",
-                (validate_tenant_id(tenant_id), experiment_id),
+                "SELECT task_spec FROM experiments WHERE tenant_id = %s AND model_id = %s "
+                "ORDER BY id DESC LIMIT 1",
+                (validate_tenant_id(tenant_id), check_id(model_id)),
             ).fetchone()
         return row["task_spec"] if row else None

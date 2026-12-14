@@ -1046,9 +1046,7 @@ def create_app(
         new = datasets.get(tenant, new_id_)
         if old is None or new is None:
             raise HTTPException(404, "dataset not found")
-        spec_dict = (
-            experiments.task_spec(tenant, base["experiment_id"]) if base["experiment_id"] else None
-        )
+        spec_dict = experiments.task_spec(tenant, base["model_id"])
         if spec_dict is None:
             raise HTTPException(409, "the task of this model was not recorded; train it again")
         spec = TaskSpec.model_validate(spec_dict)

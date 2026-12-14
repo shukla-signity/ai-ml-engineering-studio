@@ -329,6 +329,7 @@ class ModelVersionRepo:
         cmp = v["comparison"] or {}
         if (
             cmp.get("status") != "compared"
+            or cmp.get("delta") is None
             or cmp.get("champion", {}).get("model_id") != (champion["model_id"])
         ):
             why = cmp.get("reason") if cmp.get("status") == "not_comparable" else None
