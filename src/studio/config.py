@@ -22,6 +22,15 @@ class Settings(BaseSettings):
     # Queue a dataset quality report (no target needed) as soon as a dataset is uploaded.
     quality_on_upload: bool = True
 
+    # Retraining (Phase 5D). Retrain when the new dataset has grown by this many percent over the
+    # one the production model was trained on, or its time column reaches this many percent
+    # further than before (of the old data's time span).
+    retrain_new_rows_pct: float = 20.0
+    retrain_new_time_pct: float = 20.0
+    # A challenger replaces the production model only if its primary metric is at least this
+    # much better on the same test rows (0 = "not worse"), in the metric's own units.
+    promotion_min_improvement: float = 0.0
+
     # AI provider credentials (Phase 5G). Tenants bring their own provider keys; they are stored
     # encrypted with this master key, which must never be put in the database or in git.
     # Create one with `python -m studio.admin new-secrets-key`. Without it the AI provider

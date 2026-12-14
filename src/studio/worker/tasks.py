@@ -25,6 +25,7 @@ from studio.llm.crypto import SecretsError
 from studio.llm.service import LLMService
 from studio.ml.automl import run_experiment
 from studio.ml.automl.run import spec_from_legacy
+from studio.ml.compare import compare_to_champion
 from studio.ml.taskspec import TaskSpec
 from studio.ml.train import TrainingError
 from studio.quality import build_report
@@ -64,6 +65,30 @@ def _scalars(d: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in d.items() if isinstance(v, (int, float)) and v is not None}
 
 
+def _champion_comparison(payload: dict[str, Any], ctx: TaskContext, outcome: Any) -> dict | None:
+    """Score the model that is in production on this run's held-out test rows. Never fails the
+    run: if the champion can't be loaded or scored, the comparison says so instead."""
+    champion_id = payload.get("champion_model_id")
+    if not champion_id:
+        return None
+    ref = {"model_id": champion_id, "version": payload.get("champion_version")}
+    job = ctx.queue.find_train_job(champion_id, ctx.tenant_id)
+    if job is None or job["status"] != "done" or not job["output_key"]:
+        return {"status": "not_comparable", "champion": ref,
+                "reason": "the production model's files could not be found"}  # fmt: skip
+    try:
+        prefix = job["output_key"]
+        meta = json.loads(ctx.store.get(f"{prefix}/meta.json"))
+        pipe = joblib.load(io.BytesIO(ctx.store.get(f"{prefix}/model.joblib")))
+    except Exception as exc:  # corrupt, missing or from an incompatible library version
+        why = f"the production model could not be loaded ({type(exc).__name__})"
+        return {"status": "not_comparable", "champion": ref, "reason": why}
+    if meta.get("task_type") == "forecast" or outcome.task == "forecast":
+        return {"status": "not_comparable", "champion": ref,
+                "reason": "forecast models are not compared on a shared test set"}  # fmt: skip
+    return compare_to_champion(outcome, pipe, meta, ref)
+
+
 def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     """Train by running the AutoML engine: several candidates, tuned and compared on the
     training data, then one look at an untouched test set and a promotion gate.
@@ -99,6 +124,8 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     except (TrainingError, ValueError) as exc:
         raise PermanentTaskError(str(exc)) from exc
 
+    ctx.progress(93, "comparing with the model in production")
+    comparison = _champion_comparison(payload, ctx, outcome)
     ctx.progress(95, "saving model and experiment")
     buf = io.BytesIO()
     joblib.dump(outcome.model, buf)
@@ -115,6 +142,7 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
         outcome=outcome,
         task_spec=spec.model_dump(mode="json"),
         intent_id=payload.get("intent_id"),
+        comparison=comparison,
     )
     meta = {
         "dataset_id": payload["dataset_id"],
@@ -133,6 +161,7 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
         "gate": {"passed": outcome.gate["passed"], "checks": outcome.gate["checks"]},
         "experiment_id": experiment_id,
         "intent_id": payload.get("intent_id"),
+        "model_name": payload.get("model_name"),
     }
     ctx.save("meta.json", json.dumps(meta).encode())  # last: it marks the attempt complete
 
