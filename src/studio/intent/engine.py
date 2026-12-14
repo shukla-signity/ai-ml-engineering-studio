@@ -38,7 +38,7 @@ MAX_ROUNDS = 5  # model calls per intent; after the last one an unresolved inten
 OPTION_LIMIT = 12
 
 # Problems no answer can fix: the data, not the wording, is the obstacle.
-_BLOCKING = ("quality_fail:", "history", "cardinality")
+_BLOCKING = ("quality_fail:",)
 
 TASK_LABELS = {
     "binary": "a yes/no outcome",
@@ -189,16 +189,25 @@ def question_for(issue: SpecIssue, task: str | None, kinds: dict[str, str]) -> C
     )
 
 
-def _definition_question(spec: TaskSpec, answered: set[str]) -> Clarification | None:
+def _answer_text(turns: list[dict[str, Any]]) -> str:
+    return " ".join(
+        a["answer"].lower() for t in turns if t["type"] == "answers" for a in t["answers"]
+    )
+
+
+def _definition_question(spec: TaskSpec, turns: list[dict[str, Any]]) -> Clarification | None:
     """The person must confirm what a label recipe means before it is used."""
     ref = spec.label_recipe
     if ref is None or ref.id not in RECIPES or not RECIPES[ref.id].definition_params:
         return None
     qid = f"def:{ref.id}"
-    if qid in answered:
-        return None
     recipe = RECIPES[ref.id]
     guess = {k: ref.params.get(k) for k in recipe.definition_params}
+    # Confirmed means: the person answered, and every defining value now proposed is one they
+    # actually said. If the model drifts from the answer, the person is asked again.
+    said = _answer_text(turns)
+    if qid in answered_ids(turns) and all(str(v).lower() in said for v in guess.values()):
+        return None
     options = []
     if ref.id == "inactivity_churn":
         proposed = guess["window_days"]
@@ -327,7 +336,7 @@ def evaluate(
 
     questions: list[Clarification] = [question_for(i, proposal.task_type, kinds) for i in issues]
     if spec is not None and not issues:
-        definition = _definition_question(spec, answered_ids(turns))
+        definition = _definition_question(spec, turns)
         if definition:
             questions.append(definition)
     questions += [

@@ -178,7 +178,9 @@ def test_future_purchase_recipe_asks_for_product_and_window():
     (q,) = d.questions
     assert q.id == "def:future_purchase_of" and "Which product" in q.text
     assert "product: tea" in q.options[0]
-    assert decide(p, answered(q.id), 2).status == "proposed"
+    said = [{"type": "request", "text": "x"}, {"type": "answers", "answers": [
+        {"question_id": q.id, "answer": "tea within 30 days"}]}]  # fmt: skip
+    assert decide(p, said, 2).status == "proposed"
 
 
 # ---- invented columns are never repaired -----------------------------------------------------
@@ -241,10 +243,10 @@ def test_a_dataset_that_failed_quality_is_unsupported_with_the_reason():
     assert d.status == "unsupported" and "only 12 rows" in d.reason
 
 
-def test_too_little_history_for_the_horizon_is_unsupported_not_a_question():
+def test_too_little_history_for_the_horizon_is_a_question_the_person_can_fix():
     d = decide(proposal(task_type="forecast", target_column="amount", time_column="order_date",
                         horizon=365, freq="D"))  # fmt: skip
-    assert d.status == "unsupported" and "needs at least" in d.reason
+    assert d.status == "needs_clarification" and "needs at least" in d.questions[0].text
 
 
 # ---- questions: bounded, deduplicated, ordered ---------------------------------------------
@@ -395,3 +397,17 @@ def test_column_names_cannot_break_out_of_the_data_block_or_change_the_rules():
     # and whatever the model then does, the validator only accepts columns that exist
     d = evaluate(proposal(task_type="regression", target_column="ghost"), profile, None, [], 1)
     assert d.status == "needs_clarification" and d.spec is None
+
+
+def test_a_model_that_ignores_the_confirmed_definition_is_asked_again():
+    drifted = churn()
+    drifted.label_recipe_params = {**CHURN, "window_days": 90}  # the person said 30
+    d = decide(drifted, answered("def:inactivity_churn"), rounds=2)
+    assert d.status == "needs_clarification" and d.questions[0].id == "def:inactivity_churn"
+    assert d.questions[0].options[0] == "No purchase for 90 days"  # its current guess, first
+    assert decide(churn(), answered("def:inactivity_churn"), rounds=2).status == "proposed"
+
+
+def test_the_amount_column_cannot_also_be_the_target():
+    d = decide(proposal(task_type="regression", target_column="amount", amount_column="amount"))
+    assert any(i.code == "role_clash" for i in d.issues)

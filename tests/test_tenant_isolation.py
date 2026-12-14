@@ -15,6 +15,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from studio.api.main import create_app
+from studio.intent.repo import IntentRepo
 from tests.conftest import Tenant, make_tenant
 from tests.test_train import make_df
 
@@ -25,7 +26,7 @@ def app(clean_db, storage_root):
 
 
 @pytest.fixture
-def world(app, auth, worker):
+def world(app, auth, worker, clean_db):
     """acme's resources, plus clients for both tenants."""
     acme, globex = make_tenant(auth, "acme"), make_tenant(auth, "globex")
     a, g = TestClient(app, headers=acme.h), TestClient(app, headers=globex.h)
@@ -47,6 +48,9 @@ def world(app, auth, worker):
     cred = a.post(
         "/llm/credentials", json={"provider": "anthropic", "api_key": "sk-acme-secret-0123456789"}
     ).json()
+    intent = IntentRepo(clean_db).create(
+        "acme", ds["dataset_id"], "predict spend", acme.owner.user_id
+    )
     return {
         "a": a,
         "g": g,
@@ -59,6 +63,7 @@ def world(app, auth, worker):
         "member": member["user_id"],
         "key": key["key_id"],
         "cred": cred["credential_id"],
+        "intent_id": intent["id"],
         "feature": "intent",
     }
 
@@ -81,6 +86,12 @@ ATTACKS = [
         "/models/train",
         {"dataset_id": "{ds}", "task_spec": {"task": "regression", "target": "spend"}},
     ),
+    ("POST", "/datasets/{ds}/intents", {"text": "predict spend"}),
+    ("GET", "/intents/{intent_id}", None),
+    ("POST", "/intents/{intent_id}/answers", {"answers": [{"answer": "yes"}]}),
+    ("POST", "/intents/{intent_id}/retry", None),
+    ("POST", "/intents/{intent_id}/confirm", None),
+    ("POST", "/intents/{intent_id}/cancel", None),
     ("GET", "/jobs/{job}", None),
     ("GET", "/jobs/{queued_job}", None),
     ("POST", "/jobs/{queued_job}/cancel", None),
@@ -164,6 +175,7 @@ GHOSTS = [
     ("GET", "/datasets/{ds}"),
     ("GET", "/datasets/{ds}/report"),
     ("POST", "/datasets/{ds}/analyze"),
+    ("GET", "/intents/{intent_id}"),
     ("GET", "/jobs/{job}"),
     ("POST", "/jobs/{queued_job}/cancel"),
     ("GET", "/models/{model}"),
@@ -183,6 +195,7 @@ def test_another_tenants_resource_looks_exactly_like_a_missing_one(world, method
         "member": "0" * 32,
         "key": "0" * 32,
         "cred": "0" * 32,
+        "intent_id": "0" * 32,
         "feature": "intent",
         "job": 999999,
         "queued_job": 999999,
@@ -222,6 +235,7 @@ def test_acme_is_unaffected_by_globexs_attempts(world):
     still = {k["key_id"]: k["revoked"] for k in a.get("/keys").json()}
     assert still[world["key"]] is False  # globex could not revoke acme's key
     assert a.get("/me").status_code == 200
+    assert a.get(f"/intents/{world['intent_id']}").json()["status"] == "interpreting"
     creds = a.get("/llm/credentials").json()
     assert [c["credential_id"] for c in creds] == [world["cred"]]  # not rotated or removed
     assert creds[0]["key_hint"] == "6789"

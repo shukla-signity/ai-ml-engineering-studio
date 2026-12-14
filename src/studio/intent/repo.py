@@ -61,17 +61,32 @@ class IntentRepo:
         intent_id: str,
         allowed: tuple[str, ...],
         turn: dict[str, Any] | None,
+        *,
+        expected_round: int | None = None,
+        bump: bool = True,
     ) -> dict[str, Any] | None:
         """Move to ``interpreting`` for another model call, adding the person's ``turn`` (their
-        answers) if there is one. Only from one of the ``allowed`` states; returns the new row,
-        or None when the intent is not in such a state (someone else got there first)."""
+        answers) if there is one. Only from one of the ``allowed`` states and, when given, only
+        if it is still at ``expected_round`` (a stale request cannot act on a newer round);
+        ``bump=False`` re-runs the same round (a retry after a failure). Returns the new row,
+        or None when someone else got there first."""
         with self._connect() as conn:
             return conn.execute(
-                "UPDATE prediction_intents SET status = 'interpreting', rounds = rounds + 1, "
+                "UPDATE prediction_intents SET status = 'interpreting', "
+                "rounds = rounds + %s, job_id = NULL, "
                 "turns = turns || %s::jsonb, error = NULL, reason = NULL, questions = '[]', "
                 "card = NULL, updated_at = now() "
-                "WHERE tenant_id = %s AND id = %s AND status = ANY(%s) RETURNING *",
-                (Jsonb([turn] if turn else []), tenant_id, intent_id, list(allowed)),
+                "WHERE tenant_id = %s AND id = %s AND status = ANY(%s) "
+                "AND (%s::int IS NULL OR rounds = %s) RETURNING *",
+                (
+                    1 if bump else 0,
+                    Jsonb([turn] if turn else []),
+                    tenant_id,
+                    intent_id,
+                    list(allowed),
+                    expected_round,
+                    expected_round,
+                ),
             ).fetchone()
 
     def finish_round(

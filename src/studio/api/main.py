@@ -16,6 +16,7 @@ artifacts are hash-checked but not yet signed (Phase 6).
 import io
 import json
 import logging
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -511,9 +512,16 @@ def create_app(
             # The job died without recording a result (every retry used, or cancelled).
             if job is not None and job["status"] in ("failed", "cancelled"):
                 intents.fail(
-                    tenant, intent_id, None, "job_failed",
+                    tenant, intent_id, row["rounds"], "job_failed",
                     "the background job did not finish; try again",
                 )  # fmt: skip
+                row = intents.get(tenant, intent_id)
+        elif row["status"] == "interpreting" and row["job_id"] is None:
+            # the API died between recording the round and queueing its job
+            age = datetime.now(UTC) - row["updated_at"]
+            if age > timedelta(minutes=2):
+                intents.fail(tenant, intent_id, row["rounds"], "job_failed",
+                             "the request was never queued; try again")  # fmt: skip
                 row = intents.get(tenant, intent_id)
         return row
 
@@ -614,7 +622,9 @@ def create_app(
             "issues": [i["message"] for i in row["validation"]] if open_q else [],
         }
         need_ai(tenant)
-        moved = intents.start_round(tenant, intent_id, (status,), turn)
+        moved = intents.start_round(
+            tenant, intent_id, (status,), turn, expected_round=row["rounds"]
+        )
         if moved is None:
             raise IntentConflict("intent_state", "this intent changed; reload and try again")
         return queue_round(tenant, moved)
@@ -626,7 +636,9 @@ def create_app(
         if row["status"] != "failed":
             raise IntentConflict("intent_state", f"this intent is {row['status']}, not failed")
         need_ai(tenant)
-        moved = intents.start_round(tenant, intent_id, ("failed",), None)
+        moved = intents.start_round(
+            tenant, intent_id, ("failed",), None, expected_round=row["rounds"], bump=False
+        )
         if moved is None:
             raise IntentConflict("intent_state", "this intent changed; reload and try again")
         return queue_round(tenant, moved)
