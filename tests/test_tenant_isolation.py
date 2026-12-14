@@ -11,6 +11,7 @@ this table, so new endpoints can't silently skip the isolation check.
 import io
 import re
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
@@ -64,6 +65,8 @@ def world(app, auth, worker, clean_db):
         "key": key["key_id"],
         "cred": cred["credential_id"],
         "intent_id": intent["id"],
+        "name": done["model_name"],
+        "version": 1,
         "feature": "intent",
     }
 
@@ -92,6 +95,14 @@ ATTACKS = [
     ("POST", "/intents/{intent_id}/retry", None),
     ("POST", "/intents/{intent_id}/confirm", None),
     ("POST", "/intents/{intent_id}/cancel", None),
+    ("GET", "/datasets/{ds}/lineage", None),
+    ("GET", "/models/{name}/versions", None),
+    ("GET", "/models/{name}/versions/{version}", None),
+    ("GET", "/models/{name}/history", None),
+    ("POST", "/models/{name}/versions/{version}/promote", {}),
+    ("POST", "/models/{name}/rollback", {}),
+    ("GET", "/models/{name}/retrain-check", None),
+    ("POST", "/models/{name}/retrain", {}),
     ("GET", "/jobs/{job}", None),
     ("GET", "/jobs/{queued_job}", None),
     ("POST", "/jobs/{queued_job}/cancel", None),
@@ -127,6 +138,7 @@ OWN_SCOPE = {
     ("GET", "/keys"),
     ("POST", "/keys"),
     ("POST", "/datasets"),
+    ("GET", "/models"),
     ("GET", "/llm/providers"),
     ("GET", "/llm/credentials"),
     ("POST", "/llm/credentials"),
@@ -134,6 +146,10 @@ OWN_SCOPE = {
     ("DELETE", "/llm/active/{feature}"),
     ("GET", "/llm/audit"),
 }
+
+
+# Endpoints that take a file upload, so they are exercised by their own test below.
+UPLOADS = {("POST", "/datasets/{ds}/append")}
 
 
 def fill(value, world):
@@ -158,7 +174,11 @@ def test_every_route_is_covered(app):
         if path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"):
             continue
         routes |= {(m, shape(path)) for m in route.methods - {"HEAD", "OPTIONS"}}
-    covered = {(m, shape(p)) for m, p, _ in ATTACKS} | {(m, shape(p)) for m, p in OWN_SCOPE}
+    covered = (
+        {(m, shape(p)) for m, p, _ in ATTACKS}
+        | {(m, shape(p)) for m, p in OWN_SCOPE}
+        | {(m, shape(p)) for m, p in UPLOADS}
+    )
     assert routes - covered == set(), "add these endpoints to the isolation tests"
     assert covered - routes == set(), "stale entries in the isolation tests"
 
@@ -176,6 +196,8 @@ GHOSTS = [
     ("GET", "/datasets/{ds}/report"),
     ("POST", "/datasets/{ds}/analyze"),
     ("GET", "/intents/{intent_id}"),
+    ("GET", "/models/{name}/versions"),
+    ("GET", "/models/{name}/history"),
     ("GET", "/jobs/{job}"),
     ("POST", "/jobs/{queued_job}/cancel"),
     ("GET", "/models/{model}"),
@@ -196,6 +218,7 @@ def test_another_tenants_resource_looks_exactly_like_a_missing_one(world, method
         "key": "0" * 32,
         "cred": "0" * 32,
         "intent_id": "0" * 32,
+        "name": "no-such-model",
         "feature": "intent",
         "job": 999999,
         "queued_job": 999999,
@@ -236,6 +259,9 @@ def test_acme_is_unaffected_by_globexs_attempts(world):
     assert still[world["key"]] is False  # globex could not revoke acme's key
     assert a.get("/me").status_code == 200
     assert a.get(f"/intents/{world['intent_id']}").json()["status"] == "interpreting"
+    assert [v["status"] for v in a.get(f"/models/{world['name']}/versions").json()["versions"]] == [
+        "production"
+    ]
     creds = a.get("/llm/credentials").json()
     assert [c["credential_id"] for c in creds] == [world["cred"]]  # not rotated or removed
     assert creds[0]["key_hint"] == "6789"
@@ -283,3 +309,30 @@ def test_storage_keys_of_both_tenants_stay_in_their_own_prefix(world, store):
     assert store.backend.list_keys("tenants/globex") == []
     row = store.registry.get(f"tenants/acme/datasets/{world['ds']}/data.parquet")
     assert row is not None
+
+
+def test_another_tenant_cannot_append_to_a_dataset(world):
+    csv = make_df().to_csv(index=False).encode()
+    files = {"file": ("more.csv", io.BytesIO(csv), "text/csv")}
+    r = world["g"].post(f"/datasets/{world['ds']}/append", files=files)
+    assert r.status_code == 404
+    ghost = world["g"].post(
+        f"/datasets/{'0' * 32}/append", files={"file": ("more.csv", io.BytesIO(csv), "text/csv")}
+    )
+    assert (r.status_code, r.json()) == (ghost.status_code, ghost.json())
+    assert world["a"].get(f"/datasets/{world['ds']}").json()["rows"] == 200
+
+
+def test_the_same_model_name_in_another_tenant_never_gets_acmes_champion(world, clean_db):
+    """globex training a model called like acme's starts its own history: acme's production
+    version is not its champion, so nothing of acme's is loaded or scored for globex."""
+    g = world["g"]
+    csv = make_df().to_csv(index=False).encode()
+    ds = g.post("/datasets", files={"file": ("d.csv", io.BytesIO(csv), "text/csv")}).json()
+    body = {"dataset_id": ds["dataset_id"], "target": "spend", "task": "regression"}
+    t = g.post("/models/train", json=body).json()
+    assert t["model_name"] == world["name"]
+    with psycopg.connect(clean_db) as conn:
+        payload = conn.execute("SELECT payload FROM jobs WHERE id = %s", (t["job_id"],)).fetchone()
+    assert "champion_model_id" not in payload[0]
+    assert g.get("/models").json() == {"models": []}  # nothing finished for globex yet

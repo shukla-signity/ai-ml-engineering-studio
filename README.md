@@ -4,7 +4,7 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 5H (describe your goal in words) and 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
+> Status: Phase 5D (model versions, promotion, rollback, retraining), 5H (describe your goal in words) and 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
 > features, AutoML with experiment tracking) and Phase 4 (API-key auth, tenants and roles,
 > per-tenant job limits). See `docs/architecture-spikes-report.md` for the evidence
 > behind the architecture decisions.
@@ -69,6 +69,19 @@ confirm. Invented columns, unsupported requests and data that failed the quality
 refused with a reason, never guessed. The AI never picks the model and never sees a row.
 Details: `docs/decisions/0010-intent-engine.md`.
 
+## Model versions and retraining
+
+Every finished training run is a *version* of a named model (`model_name` on `POST /models/train`,
+default `<target>-<kind>`). One version serves (`production`); a new one starts as a `candidate`,
+is scored against the production model on its own held-out test rows, and replaces it only through
+`POST /models/{name}/versions/{v}/promote` (admins; a failed gate can never be promoted; an
+overridden comparison needs a reason). `POST /models/{name}/rollback` puts the previous version
+back, and the old one stays loadable. Predict with a model id or just the name (= the production
+version). Add rows with `POST /datasets/{id}/append` (same columns and types, duplicates dropped
+and counted, a new dataset version that points at the old one), ask `GET
+/models/{name}/retrain-check` whether the new data justifies it, and `POST /models/{name}/retrain`
+trains the next version. Details and limits: `docs/decisions/0011-model-versions-and-retraining.md`.
+
 ## How jobs work
 
 `POST /models/train` returns `202` with a `job_id`. A worker claims the job with
@@ -90,7 +103,7 @@ Details: `docs/decisions/0003-storage-and-datasets.md`.
 
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
+- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log
