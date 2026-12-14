@@ -314,7 +314,7 @@ def test_a_rejected_key_fails_the_intent_without_touching_data_or_experiments(en
     assert env.admin.post(f"/intents/{iid}/retry").status_code == 202
     run_jobs(env)
     v = intent(env, iid)
-    assert v["status"] == "proposed" and v["error"] is None and v["round"] == 2
+    assert v["status"] == "proposed" and v["error"] is None and v["round"] == 1
     assert KEY not in caplog.text and "SECRET-DETAIL" not in caplog.text
 
 
@@ -617,3 +617,47 @@ def test_intent_text_is_bounded(env):
         assert r.status_code == 422
     assert env.admin.post("/datasets/" + "0" * 32 + "/intents", json={"text": "hello there"}
                           ).status_code == 404  # fmt: skip
+
+
+def test_a_retry_reruns_the_same_round_and_a_stale_job_cannot_fail_it(env):
+    configure_ai(env)
+    ds = csv_upload(env.admin, fraud_frame())
+    run_jobs(env)
+    env.router.script(CLAUDE, error(503, "overloaded"))
+    iid = start(env, ds)
+    run_jobs(env)
+    assert intent(env, iid)["status"] == "failed"
+    say(env, FRAUD)
+    env.admin.post(f"/intents/{iid}/retry")
+    v = intent(env, iid)  # read before the new job ran: the old failed job must not count
+    assert v["status"] == "interpreting" and v["round"] == 1
+    run_jobs(env)
+    assert intent(env, iid)["status"] == "proposed"
+
+
+def test_a_stale_request_cannot_act_on_a_newer_round(env):
+    from studio.intent.repo import IntentRepo
+
+    configure_ai(env)
+    ds = csv_upload(env.admin, fraud_frame())
+    run_jobs(env)
+    say(env, {**FRAUD, "questions": [{"text": "Which?"}]})
+    iid = start(env, ds)
+    run_jobs(env)
+    repo = IntentRepo(env.dsn)
+    allowed = ("needs_clarification",)
+    assert repo.start_round("acme", iid, allowed, None, expected_round=7) is None
+    assert repo.start_round("acme", iid, allowed, None, expected_round=1)["rounds"] == 2
+
+
+def test_an_intent_that_was_never_queued_does_not_stay_interpreting_forever(env):
+    configure_ai(env)
+    ds = csv_upload(env.admin, fraud_frame())
+    from studio.intent.repo import IntentRepo
+
+    row = IntentRepo(env.dsn).create("acme", ds["dataset_id"], "predict fraud", "u")
+    assert intent(env, row["id"])["status"] == "interpreting"  # fresh: give it time
+    with psycopg.connect(env.dsn, autocommit=True) as conn:
+        conn.execute("UPDATE prediction_intents SET updated_at = now() - interval '5 minutes'")
+    v = intent(env, row["id"])
+    assert v["status"] == "failed" and v["error"]["code"] == "job_failed"

@@ -7,8 +7,7 @@ One row per "describe what you want to predict" conversation. ``turns`` keeps th
 exchange (the request, each proposal the model made, the questions and the person's answers)
 so any confirmed task can be traced back. ``task_spec`` is set only on confirmation and never
 changes afterwards: reproducibility is guaranteed at the confirmed spec, not at the model's
-wording. Raw model output is stored (it holds only what we sent plus the model's text, never
-a key) for debugging.
+wording. The parsed proposal of each round is stored in ``turns`` (never a key).
 """
 
 from alembic import op

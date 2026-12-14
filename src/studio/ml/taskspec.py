@@ -130,7 +130,12 @@ def validate_task_spec(
     check_role("time_column", {"datetime"}, "the time column must hold dates")
     check_role("amount_column", {"numeric"}, "the amount column must hold numbers")
     check_role("series_id", {"categorical", "boolean", "numeric"}, "cannot identify series")
-    names = [n for n in (spec.target, spec.time_column, spec.entity_column, spec.series_id) if n]
+    names = [
+        n
+        for n in (spec.target, spec.time_column, spec.entity_column, spec.series_id,
+                  spec.amount_column)
+        if n
+    ]  # fmt: skip
     if len(names) != len(set(names)):
         bad("columns", "role_clash", "target, time, entity and series columns must differ")
 
