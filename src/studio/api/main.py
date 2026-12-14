@@ -13,6 +13,7 @@ Known shortcut, replaced in a later phase:
 artifacts are hash-checked but not yet signed (Phase 6).
 """
 
+import hashlib
 import io
 import json
 import logging
@@ -22,16 +23,25 @@ from typing import Any
 
 import joblib
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 import studio
+from studio.append import AppendRejected, combine
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
-from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
+from studio.datasets import (
+    DatasetError,
+    DatasetRepo,
+    ingest_csv,
+    parse_csv,
+    profile_frame,
+    read_dataset_frame,
+    safe_name,
+)
 from studio.experiments import ExperimentRepo
 from studio.intent.engine import MAX_ROUNDS, final_spec
 from studio.intent.repo import IntentRepo
@@ -48,6 +58,7 @@ from studio.llm.config import (
 )
 from studio.llm.crypto import SecretsError
 from studio.llm.providers import PROVIDERS
+from studio.ml.retrain import decide, spec_time_column, time_extent
 from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
 from studio.storage.base import IntegrityError
@@ -55,6 +66,15 @@ from studio.storage.keys import InvalidIdError, check_id, new_id, tenant_key, te
 from studio.storage.local import LocalBackend
 from studio.storage.objects import ObjectStore
 from studio.storage.registry import ObjectRegistry
+from studio.versions import (
+    ID_RE,
+    ModelVersionRepo,
+    VersionConflict,
+    VersionNotFound,
+    default_model_name,
+    task_family,
+    valid_model_name,
+)
 from studio.worker.queue import Queue
 
 log = logging.getLogger("studio.api")
@@ -82,6 +102,18 @@ class TrainRequest(BaseModel):
     task: Task | None = None
     task_spec: TaskSpec | None = None
     intent_id: str | None = Field(default=None, max_length=40)
+    # Which model this trains a new version of. Leave it out for "<target>-<kind of task>".
+    model_name: str | None = Field(default=None, max_length=63)
+
+    @field_validator("model_name")
+    @classmethod
+    def _name(cls, v: str | None) -> str | None:
+        if v is not None and not valid_model_name(v):
+            raise ValueError(
+                "model_name: lowercase letters, digits, '.', '_' or '-', starting with a letter "
+                "or digit, at most 63 characters, and not a 32-character hex id"
+            )
+        return v
 
     @model_validator(mode="after")
     def _one_form(self):
@@ -154,6 +186,21 @@ class AnalyzeRequest(BaseModel):
         return self
 
 
+class PromoteRequest(BaseModel):
+    force: bool = False  # admins only: override the champion comparison (never the gate)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RollbackRequest(BaseModel):
+    to_version: int | None = Field(default=None, ge=1)  # default: the one it replaced
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class RetrainRequest(BaseModel):
+    dataset_id: str | None = None  # default: the newest dataset grown from the current one
+    force: bool = False  # train even when no trigger fired
+
+
 class PredictRequest(BaseModel):
     rows: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_PREDICT_ROWS)
 
@@ -181,6 +228,9 @@ def _dataset_view(row: dict[str, Any]) -> dict[str, Any]:
         "sha256": row["sha256"],
         "columns": row["profile"]["columns"],
         "warnings": row["profile"]["warnings"],
+        "version": row.get("version", 1),
+        "parent_id": row.get("parent_id"),
+        "append": row.get("append_info"),
     }
 
 
@@ -212,6 +262,7 @@ def create_app(
     store = ObjectStore(LocalBackend(storage_dir or settings.storage_dir), ObjectRegistry(dsn))
     datasets = DatasetRepo(dsn)
     experiments = ExperimentRepo(dsn)
+    versions = ModelVersionRepo(dsn)
     intents = IntentRepo(dsn)
     queue = Queue(dsn)
     auth = AuthRepo(dsn)
@@ -282,6 +333,23 @@ def create_app(
     @app.exception_handler(IntentConflict)
     def _intent_conflict(_, exc: IntentConflict):
         return JSONResponse(status_code=409, content={"detail": str(exc), "code": exc.code})
+
+    @app.exception_handler(AppendRejected)
+    def _append_rejected(_, exc: AppendRejected):
+        status = 409 if exc.code == "nothing_to_append" else 422
+        body = {"detail": str(exc), "code": exc.code, **exc.details}
+        return JSONResponse(status_code=status, content=body)
+
+    @app.exception_handler(VersionNotFound)
+    def _version_not_found(_, exc: VersionNotFound):
+        return JSONResponse(status_code=404, content={"detail": "model version not found"})
+
+    @app.exception_handler(VersionConflict)
+    def _version_conflict(_, exc: VersionConflict):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "code": exc.code, "forceable": exc.forceable},
+        )
 
     @app.exception_handler(LLMNotConfigured)
     @app.exception_handler(LLMCredentialInvalid)
@@ -413,6 +481,10 @@ def create_app(
         except Exception:
             store.delete(key)  # don't leave an orphan file behind
             raise
+        queue_upload_report(tenant, dataset_id)
+        return _dataset_view(datasets.get(tenant, dataset_id))
+
+    def queue_upload_report(tenant: str, dataset_id: str) -> None:
         if settings.quality_on_upload:
             # Not counted against the tenant's queue limit: it must not eat training capacity.
             try:
@@ -420,7 +492,65 @@ def create_app(
             except Exception:
                 # The upload succeeded; the report can still be requested with /analyze.
                 log.exception("could not queue the quality report for dataset %s", dataset_id)
-        return _dataset_view(datasets.get(tenant, dataset_id))
+
+    @app.post("/datasets/{dataset_id}/append", status_code=201)
+    def append_dataset(
+        dataset_id: str,
+        file: UploadFile,
+        key_column: str | None = Form(default=None),
+        tenant: str = Depends(get_tenant),
+    ):
+        """Add rows to a dataset. The file must have the same columns and types. Rows already
+        there are dropped (every value equal, or the same ``key_column`` value) and counted. What
+        is left becomes a *new dataset* that points at this one; the old one never changes."""
+        parent = datasets.get(tenant, dataset_id)
+        if parent is None:
+            raise HTTPException(404, "dataset not found")
+        data = file.file.read(MAX_UPLOAD_BYTES + 1)
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(413, f"file larger than {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+        try:
+            new_frame, warnings = parse_csv(data)
+        except DatasetError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        result = combine(
+            read_dataset_frame(store, parent["object_key"]),
+            new_frame,
+            (key_column or "").strip() or None,
+        )
+        profile = profile_frame(result.frame, warnings)
+        buf = io.BytesIO()
+        result.frame.write_parquet(buf, compression="zstd")
+        child_id = new_id()
+        key = tenant_key(tenant, "datasets", child_id, "data.parquet")
+        store.put(key, buf.getvalue())
+        try:
+            datasets.create(
+                tenant_id=tenant,
+                dataset_id=child_id,
+                name=parent["name"],
+                row_count=profile["rows"],
+                profile=profile,
+                object_key=key,
+                parent_id=parent["id"],
+                version=parent["version"] + 1,
+                append_info=result.report,
+            )
+        except Exception:
+            store.delete(key)
+            raise
+        queue_upload_report(tenant, child_id)
+        return _dataset_view(datasets.get(tenant, child_id))
+
+    @app.get("/datasets/{dataset_id}/lineage")
+    def dataset_lineage(dataset_id: str, tenant: str = Depends(get_tenant)):
+        """This dataset and every version it grew from, newest first."""
+        chain = datasets.lineage(tenant, dataset_id)
+        if not chain:
+            raise HTTPException(404, "dataset not found")
+        for c in chain:
+            c["created_at"] = c["created_at"].isoformat()
+        return {"dataset_id": dataset_id, "versions": chain}
 
     @app.get("/datasets/{dataset_id}")
     def get_dataset(dataset_id: str, tenant: str = Depends(get_tenant)):
@@ -709,17 +839,46 @@ def create_app(
                 raise HTTPException(422, [i.model_dump() for i in issues])
         elif req.target not in [c["name"] for c in row["profile"]["columns"]]:
             raise HTTPException(422, f"target column '{req.target}' not found")
-        # Quality reports don't count: uploading a file must not block training.
-        if _over_queue_limit(tenant, exclude_task="quality"):
-            raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
-        model_id = new_id()
         if intent:  # the frozen spec is what trains; the experiment will carry the intent id
             payload = {"dataset_id": dataset_id, "task_spec": spec.model_dump(mode="json"),
                        "intent_id": intent["id"]}  # fmt: skip
         else:
-            payload = req.model_dump(mode="json", exclude_none=True)
-        job_id = queue.enqueue("train", {**payload, "model_id": model_id}, tenant_id=tenant)
-        return {"job_id": job_id, "model_id": model_id, "status": "todo"}
+            payload = req.model_dump(mode="json", exclude_none=True, exclude={"model_name"})
+        goal = spec.model_dump(mode="json") if spec else {"task": req.task, "target": req.target}
+        return enqueue_train(tenant, payload, goal, req.model_name)
+
+    def enqueue_train(
+        tenant: str, payload: dict[str, Any], goal: dict[str, Any], model_name: str | None
+    ) -> dict[str, Any]:
+        """Queue a training run as a new version of ``model_name`` (default: target + kind of
+        task). If that model already has a production version, the run will also score it on its
+        own test rows, so the two can be compared before anything is promoted."""
+        # Quality reports don't count: uploading a file must not block training.
+        if _over_queue_limit(tenant, exclude_task="quality"):
+            raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
+        versions.sync(tenant)  # so a model that just finished is already the champion
+        name = model_name or default_model_name(goal)
+        existing = versions.latest(tenant, name)
+        if existing is not None and (
+            task_family(existing["task_type"]) != task_family(goal.get("task"))
+            or existing["target"] != goal.get("target")
+        ):
+            raise VersionConflict(
+                "model_name_in_use",
+                f"'{name}' is already a {task_family(existing['task_type'])} model of "
+                f"'{existing['target']}'; pick another model_name",
+            )
+        champion = versions.production(tenant, name)
+        extra: dict[str, Any] = {"model_name": name}
+        if champion is not None:
+            extra.update(
+                champion_model_id=champion["model_id"], champion_version=champion["version"]
+            )
+        model_id = new_id()
+        job_id = queue.enqueue(
+            "train", {**payload, **extra, "model_id": model_id}, tenant_id=tenant
+        )
+        return {"job_id": job_id, "model_id": model_id, "model_name": name, "status": "todo"}
 
     def own_job(job_id: int, tenant: str) -> dict[str, Any]:
         job = queue.get_job(job_id)
@@ -741,15 +900,36 @@ def create_app(
 
     # ---- models ---------------------------------------------------------
 
+    def resolve_model(ref: str, tenant: str) -> tuple[str, dict[str, Any] | None]:
+        """A model reference is either a model id (what training returned) or a model name,
+        which means the version in production now. Returns (model id, that version or None)."""
+        if ID_RE.match(ref):
+            return ref, None
+        if not valid_model_name(ref):
+            raise HTTPException(404, "model not found")
+        versions.sync(tenant)
+        prod = versions.production(tenant, ref)
+        if prod is None:
+            raise HTTPException(404, f"no production version of '{ref}'")
+        return prod["model_id"], prod
+
+    def named(prod: dict[str, Any] | None) -> dict[str, Any]:
+        return (
+            {} if prod is None else {"model_name": prod["model_name"], "version": prod["version"]}
+        )
+
     @app.get("/models/{model_id}")
     def get_model(model_id: str, tenant: str = Depends(get_tenant)):
+        """A model by id, or by name (its production version)."""
+        model_id, prod = resolve_model(model_id, tenant)
         meta, _ = trained_model(model_id, tenant)
-        return meta
+        return {**meta, **named(prod)}
 
     @app.get("/models/{model_id}/experiment")
     def get_experiment(model_id: str, tenant: str = Depends(get_tenant)):
         """How this model was chosen: the split, every candidate tried and its scores, the
         reasons for the winner, the test-set result and the promotion gate."""
+        model_id, _ = resolve_model(model_id, tenant)
         _, prefix = trained_model(model_id, tenant)
         exp = experiments.get_for_model(tenant, model_id, prefix)
         if exp is None:
@@ -758,11 +938,13 @@ def create_app(
 
     @app.post("/models/{model_id}/predict")
     def predict(model_id: str, req: PredictRequest, tenant: str = Depends(get_tenant)):
+        """Predict with a model id, or with a model name to use its production version."""
+        model_id, prod = resolve_model(model_id, tenant)
         meta, prefix = trained_model(model_id, tenant)
         if meta.get("task_type") == "forecast":
             fc = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib"))).forecast()
             fc["ds"] = fc["ds"].dt.strftime("%Y-%m-%d")
-            return {"model_id": model_id, "forecast": fc.to_dict(orient="records")}
+            return {"model_id": model_id, **named(prod), "forecast": fc.to_dict(orient="records")}
         features = meta["numeric_features"] + meta["categorical_features"]
         df = pd.DataFrame(req.rows)
         if not set(features) & set(df.columns):
@@ -774,7 +956,156 @@ def create_app(
         # store.get() verifies the SHA-256 before we hand the bytes to joblib.
         pipe = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib")))
         preds = pipe.predict(df)
-        return {"model_id": model_id, "predictions": preds.tolist()}
+        return {"model_id": model_id, **named(prod), "predictions": preds.tolist()}
+
+    # ---- model versions -------------------------------------------------
+    # A model *name* groups the versions trained under it. Exactly one version serves
+    # (production); a new one must beat it on the same test rows before it replaces it.
+
+    def known_name(name: str, tenant: str) -> list[dict[str, Any]]:
+        if not valid_model_name(name):
+            raise HTTPException(404, "model not found")
+        versions.sync(tenant)
+        found = versions.versions(tenant, name)
+        if not found:
+            raise HTTPException(404, "model not found")
+        return found
+
+    @app.get("/models")
+    def list_models(tenant: str = Depends(get_tenant)):
+        """Every model name with what is serving and how many versions it has. Models trained
+        before versions existed are listed too, as version 1 of their name."""
+        versions.sync(tenant)
+        return {"models": versions.list_models(tenant)}
+
+    @app.get("/models/{name}/versions")
+    def model_versions(name: str, tenant: str = Depends(get_tenant)):
+        return {"model_name": name, "versions": known_name(name, tenant)}
+
+    @app.get("/models/{name}/versions/{version}")
+    def model_version(name: str, version: int, tenant: str = Depends(get_tenant)):
+        known_name(name, tenant)
+        v = versions.get(tenant, name, version)
+        if v is None:
+            raise HTTPException(404, "model version not found")
+        return v
+
+    @app.get("/models/{name}/history")
+    def model_history(name: str, tenant: str = Depends(get_tenant)):
+        """Who registered, promoted or rolled back which version, newest first."""
+        known_name(name, tenant)
+        return {"model_name": name, "events": versions.history(tenant, name)}
+
+    def verified_artifact(tenant: str, name: str, version: int | None) -> None:
+        """Never put a model into production unless its file still matches what was recorded."""
+        v = versions.get(tenant, name, version) if version is not None else None
+        if (
+            v is not None
+            and hashlib.sha256(store.get(v["artifact_key"])).hexdigest() != (v["artifact_sha256"])
+        ):
+            raise VersionConflict("artifact_mismatch", "the model file does not match its record")
+
+    @app.post("/models/{name}/versions/{version}/promote")
+    def promote_version(
+        name: str,
+        version: int,
+        req: PromoteRequest | None = None,
+        p: Principal = Depends(require_admin),
+    ):
+        """Make this version the one that serves. It must have passed its gate and beaten the
+        production model on the same test rows; an admin can override the comparison (not the
+        gate) with ``force`` and a ``reason``. The old production version is archived."""
+        req = req or PromoteRequest()
+        known_name(name, p.tenant_id)
+        verified_artifact(p.tenant_id, name, version)
+        return versions.promote(
+            p.tenant_id, name, version, actor=p.user_id, force=req.force, reason=req.reason,
+            min_improvement=settings.promotion_min_improvement,
+        )  # fmt: skip
+
+    @app.post("/models/{name}/rollback")
+    def rollback_model(
+        name: str, req: RollbackRequest | None = None, p: Principal = Depends(require_admin)
+    ):
+        """Put the previous production version back (or ``to_version``). The version it
+        replaces is archived, not deleted, so you can roll forward again."""
+        req = req or RollbackRequest()
+        known_name(name, p.tenant_id)
+        verified_artifact(p.tenant_id, name, req.to_version)
+        return versions.rollback(
+            p.tenant_id, name, actor=p.user_id, to_version=req.to_version, reason=req.reason
+        )
+
+    # ---- retraining -----------------------------------------------------
+
+    def retrain_plan(tenant: str, name: str, dataset_id: str | None) -> dict[str, Any]:
+        known_name(name, tenant)
+        base = versions.production(tenant, name) or versions.latest(tenant, name)
+        old = datasets.get(tenant, base["dataset_id"])
+        new_id_ = dataset_id or datasets.newest_descendant(tenant, base["dataset_id"])
+        new = datasets.get(tenant, new_id_)
+        if old is None or new is None:
+            raise HTTPException(404, "dataset not found")
+        spec_dict = (
+            experiments.task_spec(tenant, base["experiment_id"]) if base["experiment_id"] else None
+        )
+        if spec_dict is None:
+            raise HTTPException(409, "the task of this model was not recorded; train it again")
+        spec = TaskSpec.model_validate(spec_dict)
+        old_x = new_x = None
+        time_col = spec_time_column(spec)
+        if time_col and old["id"] != new["id"]:
+            old_x = time_extent(read_dataset_frame(store, old["object_key"]), time_col)
+            new_x = time_extent(read_dataset_frame(store, new["object_key"]), time_col)
+        decision = decide(
+            old_rows=old["row_count"], new_rows=new["row_count"], old_extent=old_x,
+            new_extent=new_x, drift=None, new_rows_pct=settings.retrain_new_rows_pct,
+            new_time_pct=settings.retrain_new_time_pct,
+        )  # fmt: skip
+        return {
+            "model_name": name,
+            "base_version": base["version"],
+            "dataset_id": new["id"],
+            "spec": spec,
+            "new": new,
+            "decision": decision,
+        }
+
+    @app.get("/models/{name}/retrain-check")
+    def retrain_check(name: str, dataset_id: str | None = None, tenant: str = Depends(get_tenant)):
+        """Should this model be retrained on a newer dataset? Compares the dataset the current
+        version was trained on with ``dataset_id`` (default: the newest one grown from it)."""
+        plan = retrain_plan(tenant, name, dataset_id)
+        return {k: plan[k] for k in ("model_name", "base_version", "dataset_id", "decision")}
+
+    @app.post("/models/{name}/retrain", status_code=202)
+    def retrain(name: str, req: RetrainRequest | None = None, tenant: str = Depends(get_tenant)):
+        """Train a new version of this model on a newer dataset (a full retrain). It is queued as
+        a candidate: it is scored against the production model and must be promoted, so nothing
+        changes for the people using the model until it has proven itself."""
+        req = req or RetrainRequest()
+        plan = retrain_plan(tenant, name, req.dataset_id)
+        decision = plan["decision"]
+        if not decision["retrain"] and not req.force:
+            raise IntentConflict(
+                "retrain_not_needed", f"no retraining needed: {decision['summary']}"
+            )
+        new = plan["new"]
+        report = datasets.get_report(tenant, new["id"], None, None)
+        if report is None:
+            raise IntentConflict(
+                "report_pending",
+                "the new dataset has no quality report yet; wait for it or run POST "
+                "/datasets/{id}/analyze first, so leaking columns are excluded",
+            )
+        issues = validate_task_spec(plan["spec"], new["profile"], report)
+        if issues:
+            raise HTTPException(422, [i.model_dump() for i in issues])
+        spec_json = plan["spec"].model_dump(mode="json")
+        out = enqueue_train(
+            tenant, {"dataset_id": new["id"], "task_spec": spec_json}, spec_json, name
+        )
+        return {**out, "dataset_id": new["id"], "decision": decision}
 
     # ---- AI providers (Settings) -----------------------------------------
     # Admins manage credentials; any member may see which provider and model are in use.

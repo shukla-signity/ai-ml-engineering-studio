@@ -45,6 +45,7 @@ class ExperimentRepo:
         outcome: Any,
         task_spec: dict[str, Any] | None = None,
         intent_id: str | None = None,
+        comparison: dict[str, Any] | None = None,
     ) -> int:
         """Write the experiment and its candidates in one transaction. Saving the same
         (job, attempt) again replaces it, so a re-run is idempotent."""
@@ -58,8 +59,8 @@ class ExperimentRepo:
                 "INSERT INTO experiments (tenant_id, job_id, attempt, model_id, dataset_id, "
                 "output_key, task, primary_metric, seed, task_spec, intent_id, split, "
                 "feature_config, selection, segments, test_metrics, baseline_test_metrics, "
-                "gate, winner, gate_passed) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "gate, winner, gate_passed, comparison) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
                 "RETURNING id",
                 (
                     tenant_id, job_id, attempt, check_id(model_id), check_id(dataset_id),
@@ -69,6 +70,7 @@ class ExperimentRepo:
                     Jsonb(_clean(o.selection)), Jsonb(_clean(o.segments)),
                     Jsonb(_clean(o.test_metrics)), Jsonb(_clean(o.baseline_test_metrics)),
                     Jsonb(_clean(o.gate)), o.winner, bool(o.gate["passed"]),
+                    Jsonb(_clean(comparison)) if comparison else None,
                 ),
             ).fetchone()  # fmt: skip
             for c in o.candidates:
@@ -108,3 +110,12 @@ class ExperimentRepo:
         exp["created_at"] = exp["created_at"].isoformat()
         exp["candidates"] = cands
         return exp
+
+    def task_spec(self, tenant_id: str, experiment_id: int) -> dict[str, Any] | None:
+        """The task spec an experiment was run with (what a retrain starts from)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT task_spec FROM experiments WHERE tenant_id = %s AND id = %s",
+                (validate_tenant_id(tenant_id), experiment_id),
+            ).fetchone()
+        return row["task_spec"] if row else None

@@ -20,6 +20,7 @@ from typing import Any
 
 from studio.storage.keys import attempt_prefix
 from studio.storage.objects import ObjectStore
+from studio.versions import ModelVersionRepo
 from studio.worker.child import EXIT_PERMANENT
 from studio.worker.queue import Queue
 from studio.worker.tasks import job_tenant
@@ -139,6 +140,8 @@ class Worker:
         if rc == 0:
             if self.queue.complete(job_id, attempt, prefix):
                 log.info("job %s attempt %s done", job_id, attempt)
+                if job["task_name"] == "train":
+                    self._register_version(tenant)
             else:
                 log.warning("job %s attempt %s finished late; result discarded", job_id, attempt)
                 self._cleanup(prefix)
@@ -147,6 +150,14 @@ class Worker:
         new_status = self.queue.fail(job_id, attempt, message, retryable=rc != EXIT_PERMANENT)
         log.warning("job %s attempt %s failed (%s) -> %s", job_id, attempt, message, new_status)
         self._cleanup(prefix)
+
+    def _register_version(self, tenant: str) -> None:
+        """Make the finished model a version of its name. Never fatal: the API registers any
+        finished run it finds the next time models are read, so a miss here only delays it."""
+        try:
+            ModelVersionRepo(self.queue.dsn).sync(tenant)
+        except Exception:
+            log.exception("could not register a model version for tenant %s", tenant)
 
     def _supervise(self, job_id: int, attempt: int, proc: subprocess.Popen) -> str:
         """Heartbeat and watch for cancel until the child exits. Returns

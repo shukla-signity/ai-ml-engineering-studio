@@ -88,6 +88,9 @@ class Outcome:
     model: Any  # a fitted pipeline: raw feature columns in, predictions out
     classes: list[Any] | None
     input_columns: list[str]
+    # The untouched test rows (features, target). Kept in memory only, so a retrained model's
+    # challenger and the model in production can be scored on exactly the same rows. Never saved.
+    holdout: tuple[pd.DataFrame, pd.Series] | None = None
 
 
 def _rss_mb() -> float:
@@ -379,4 +382,5 @@ def run_tabular(
         model=best,
         classes=[_plain(c) for c in classes] if classes else None,
         input_columns=cfg.input_columns,
+        holdout=(X_te, y_te),
     )

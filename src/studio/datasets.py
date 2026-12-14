@@ -232,11 +232,14 @@ class DatasetRepo:
         row_count: int,
         profile: dict[str, Any],
         object_key: str,
+        parent_id: str | None = None,
+        version: int = 1,
+        append_info: dict[str, Any] | None = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
-                "INSERT INTO datasets (id, tenant_id, name, row_count, profile, object_key) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
+                "INSERT INTO datasets (id, tenant_id, name, row_count, profile, object_key, "
+                "parent_id, version, append_info) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     check_id(dataset_id),
                     validate_tenant_id(tenant_id),
@@ -244,6 +247,9 @@ class DatasetRepo:
                     row_count,
                     Jsonb(profile),
                     object_key,
+                    check_id(parent_id) if parent_id else None,
+                    version,
+                    Jsonb(append_info) if append_info else None,
                 ),
             )
 
@@ -252,10 +258,41 @@ class DatasetRepo:
         with self._connect() as conn:
             return conn.execute(
                 "SELECT d.id, d.tenant_id, d.name, d.row_count, d.profile, d.object_key, "
-                "d.created_at, o.sha256 FROM datasets d JOIN objects o ON o.key = d.object_key "
+                "d.created_at, d.parent_id, d.version, d.append_info, o.sha256 "
+                "FROM datasets d JOIN objects o ON o.key = d.object_key "
                 "WHERE d.tenant_id = %s AND d.id = %s",
                 (validate_tenant_id(tenant_id), check_id(dataset_id)),
             ).fetchone()
+
+    def lineage(self, tenant_id: str, dataset_id: str) -> list[dict[str, Any]]:
+        """The dataset and everything it grew from, newest first (each row: id, version,
+        parent_id, row_count, created_at). Tenant-scoped like get()."""
+        with self._connect() as conn:
+            return conn.execute(
+                "WITH RECURSIVE chain AS ("
+                " SELECT id, tenant_id, parent_id, version, row_count, created_at, 1 AS depth "
+                " FROM datasets WHERE tenant_id = %s AND id = %s"
+                " UNION ALL"
+                " SELECT d.id, d.tenant_id, d.parent_id, d.version, d.row_count, d.created_at,"
+                " c.depth + 1 FROM datasets d JOIN chain c ON d.id = c.parent_id"
+                " AND d.tenant_id = c.tenant_id) "
+                "SELECT id, parent_id, version, row_count, created_at FROM chain ORDER BY depth",
+                (validate_tenant_id(tenant_id), check_id(dataset_id)),
+            ).fetchall()
+
+    def newest_descendant(self, tenant_id: str, dataset_id: str) -> str:
+        """The most recently created dataset that grew from ``dataset_id`` (itself if none)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "WITH RECURSIVE tree AS ("
+                " SELECT id, tenant_id, created_at FROM datasets WHERE tenant_id = %s AND id = %s"
+                " UNION ALL"
+                " SELECT d.id, d.tenant_id, d.created_at FROM datasets d JOIN tree t"
+                " ON d.parent_id = t.id AND d.tenant_id = t.tenant_id) "
+                "SELECT id FROM tree ORDER BY created_at DESC, id DESC LIMIT 1",
+                (validate_tenant_id(tenant_id), check_id(dataset_id)),
+            ).fetchone()
+        return row["id"] if row else dataset_id
 
     # ---- quality reports ----------------------------------------------------
     # One row per (dataset, target, task); target and task are '' for the dataset-only
