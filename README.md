@@ -4,7 +4,7 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 5D (model versions, promotion, rollback, retraining), 5H (describe your goal in words) and 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
+> Status: Phase 5E (uncertainty, explanations, model card, monitoring), 5D (model versions, promotion, rollback, retraining), 5H (describe your goal in words) and 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
 > features, AutoML with experiment tracking) and Phase 4 (API-key auth, tenants and roles,
 > per-tenant job limits). See `docs/architecture-spikes-report.md` for the evidence
 > behind the architecture decisions.
@@ -82,6 +82,21 @@ and counted, a new dataset version that points at the old one), ask `GET
 /models/{name}/retrain-check` whether the new data justifies it, and `POST /models/{name}/retrain`
 trains the next version. Details and limits: `docs/decisions/0011-model-versions-and-retraining.md`.
 
+## Trusting a prediction, and watching it
+
+`POST /models/{name-or-id}/predict` returns, next to each prediction: calibrated class
+probabilities (classification) or a 90% interval (regression; per step for forecasts), the
+`warnings` for inputs the model was not trained for (a value outside the training range, an
+unseen category, text in a number column, a missing input), and with `"explain": true` the
+columns that pushed that row up or down. `GET /models/{ref}/card` is the model card: important
+columns, the gain over the baseline, whether more data would help, weak groups, limitations.
+Every served row is logged (`prediction_id`); report what really happened with `POST
+/models/{ref}/actuals`. A monitor job (every `STUDIO_MONITOR_INTERVAL_S` in the worker, or `POST
+/models/{ref}/monitor`) compares live inputs and outputs with the training data, measures live
+error from the actuals, and keeps `GET /models/{ref}/alerts` up to date. Drift feeds
+`retrain-check`; an alert never retrains or promotes anything. Details and limits:
+`docs/decisions/0012-uncertainty-explanations-monitoring.md`.
+
 ## How jobs work
 
 `POST /models/train` returns `202` with a `job_id`. A worker claims the job with
@@ -103,7 +118,7 @@ Details: `docs/decisions/0003-storage-and-datasets.md`.
 
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
+- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `monitoring.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log

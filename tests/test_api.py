@@ -152,7 +152,10 @@ def test_train_is_a_background_job_then_predict(client, worker, store):
 
     # Artifacts live in the attempt-scoped, tenant-scoped prefix, each with a recorded hash.
     prefix = attempt_prefix("acme", job_id, 1)
-    assert store.backend.list_keys(prefix) == [f"{prefix}/meta.json", f"{prefix}/model.joblib"]
+    assert store.backend.list_keys(prefix) == [
+        f"{prefix}/{f}"
+        for f in ("card.json", "meta.json", "model.joblib", "reference.json", "uncertainty.json")
+    ]
     assert all(store.registry.get(k) for k in store.backend.list_keys(prefix))
 
     r = client.post(
@@ -162,6 +165,11 @@ def test_train_is_a_background_job_then_predict(client, worker, store):
     assert r.status_code == 200
     a, b = r.json()["predictions"]
     assert a > b  # city "a" adds ~200 in the synthetic data
+    # Each row also carries a 90% interval, and the old `predictions` list is unchanged.
+    first = r.json()["results"][0]
+    assert first["prediction"] == a
+    assert first["interval"]["lower"] <= a <= first["interval"]["upper"]
+    assert first["interval"]["coverage"] == 0.9 and first["prediction_id"] > 0
 
 
 def test_unusable_data_fails_the_job_with_a_clear_reason_and_no_retry(client, worker):
