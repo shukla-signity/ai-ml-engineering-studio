@@ -25,13 +25,16 @@ from fastapi import Depends, FastAPI, Header, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, SecretStr, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 import studio
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
 from studio.datasets import DatasetError, DatasetRepo, ingest_csv, safe_name
 from studio.experiments import ExperimentRepo
+from studio.intent.engine import MAX_ROUNDS, final_spec
+from studio.intent.repo import IntentRepo
+from studio.intent.schema import MAX_QUESTIONS, AnswerIn, IntentProposal
 from studio.llm import redact
 from studio.llm.base import LLMError
 from studio.llm.config import (
@@ -70,21 +73,46 @@ class NewKeyRequest(BaseModel):
 
 
 class TrainRequest(BaseModel):
-    """Either the older ``target`` + ``task``, or a full ``task_spec``."""
+    """Exactly one of: a confirmed ``intent_id``, a full ``task_spec``, or the older
+    ``target`` + ``task``. ``dataset_id`` is needed for the last two; an intent knows its own."""
 
-    dataset_id: str
+    dataset_id: str | None = None
     target: str | None = None
     task: Task | None = None
     task_spec: TaskSpec | None = None
+    intent_id: str | None = Field(default=None, max_length=40)
 
     @model_validator(mode="after")
     def _one_form(self):
         legacy = self.target is not None or self.task is not None
-        if self.task_spec is not None and legacy:
-            raise ValueError("give either task_spec, or target and task, not both")
-        if self.task_spec is None and (self.target is None or self.task is None):
-            raise ValueError("give task_spec, or both target and task")
+        if sum([self.intent_id is not None, self.task_spec is not None, legacy]) != 1:
+            raise ValueError("give exactly one of: intent_id, task_spec, or target and task")
+        if legacy and (self.target is None or self.task is None):
+            raise ValueError("give both target and task")
+        if self.intent_id is None and self.dataset_id is None:
+            raise ValueError("dataset_id is required unless an intent_id is given")
         return self
+
+
+class IntentRequest(BaseModel):
+    text: str = Field(min_length=3, max_length=2000)
+
+    @field_validator("text", mode="before")
+    @classmethod
+    def _strip(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
+
+
+class AnswersRequest(BaseModel):
+    answers: list[AnswerIn] = Field(min_length=1, max_length=MAX_QUESTIONS)
+
+
+class IntentConflict(Exception):
+    """The intent is not in a state that allows this. ``code`` tells the UI which."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class NewCredentialRequest(BaseModel):
@@ -183,6 +211,7 @@ def create_app(
     store = ObjectStore(LocalBackend(storage_dir or settings.storage_dir), ObjectRegistry(dsn))
     datasets = DatasetRepo(dsn)
     experiments = ExperimentRepo(dsn)
+    intents = IntentRepo(dsn)
     queue = Queue(dsn)
     auth = AuthRepo(dsn)
     llm = LLMConfigManager(dsn, settings, llm_transport)
@@ -248,6 +277,10 @@ def create_app(
             status_code=500,
             content={"detail": "a stored credential could not be decrypted", "code": "decrypt"},
         )
+
+    @app.exception_handler(IntentConflict)
+    def _intent_conflict(_, exc: IntentConflict):
+        return JSONResponse(status_code=409, content={"detail": str(exc), "code": exc.code})
 
     @app.exception_handler(LLMNotConfigured)
     @app.exception_handler(LLMCredentialInvalid)
@@ -465,16 +498,201 @@ def create_app(
         return {"valid": not issues, "issues": [i.model_dump() for i in issues],
                 "used_report": report is not None}  # fmt: skip
 
+    # ---- prediction intents (plain-language goals) -----------------------
+    # Any member may describe a goal. The model only proposes: the backend validates, the
+    # person confirms, and AutoML (not the model) chooses the algorithm.
+
+    def own_intent(intent_id: str, tenant: str) -> dict[str, Any]:
+        row = intents.get(tenant, intent_id)
+        if row is None:
+            raise HTTPException(404, "intent not found")
+        if row["status"] == "interpreting" and row["job_id"] is not None:
+            job = queue.get_job(row["job_id"])
+            # The job died without recording a result (every retry used, or cancelled).
+            if job is not None and job["status"] in ("failed", "cancelled"):
+                intents.fail(
+                    tenant, intent_id, None, "job_failed",
+                    "the background job did not finish; try again",
+                )  # fmt: skip
+                row = intents.get(tenant, intent_id)
+        return row
+
+    def intent_view(row: dict[str, Any]) -> dict[str, Any]:
+        turns = row["turns"]
+        history = []
+        for t in turns:
+            if t["type"] == "request":
+                history.append({"question": None, "answer": t["text"]})
+            elif t["type"] == "answers":
+                history += [{"question": a.get("question"), "answer": a["answer"]}
+                            for a in t["answers"]]  # fmt: skip
+        status = row["status"]
+        return {
+            "intent_id": row["id"],
+            "dataset_id": row["dataset_id"],
+            "status": status,
+            "round": row["rounds"],
+            "max_rounds": MAX_ROUNDS,
+            "history": history,
+            "questions": row["questions"] if status == "needs_clarification" else [],
+            "issues": row["validation"] if status == "needs_clarification" else [],
+            "card": row["card"] if status in ("proposed", "confirmed") else None,
+            "reason": row["reason"] if status == "unsupported" else None,
+            "error": row["error"] if status == "failed" else None,
+            "task_spec": row["task_spec"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "prompt_version": row["prompt_version"],
+            "fallback_used": row["fallback_used"],
+            "job_id": row["job_id"],
+            "created_at": row["created_at"].isoformat(),
+            "confirmed_at": row["confirmed_at"].isoformat() if row["confirmed_at"] else None,
+        }
+
+    def queue_round(tenant: str, row: dict[str, Any]) -> dict[str, Any]:
+        """Queue the model call for the round ``row`` has just entered."""
+        try:
+            job_id = queue.enqueue(
+                "interpret_intent", {"intent_id": row["id"], "round": row["rounds"]},
+                tenant_id=tenant,
+            )  # fmt: skip
+        except Exception:
+            intents.fail(tenant, row["id"], row["rounds"], "queue_error", "could not queue the job")
+            raise
+        intents.set_job(tenant, row["id"], row["rounds"], job_id)
+        return {"intent_id": row["id"], "job_id": job_id, "status": "interpreting",
+                "round": row["rounds"]}  # fmt: skip
+
+    def need_ai(tenant: str) -> None:
+        """409 llm_not_configured / llm_credential_invalid before anything is stored, so the
+        UI can offer the guided form and no half-started conversation is left behind."""
+        llm.resolve(tenant, "intent")
+        if _over_queue_limit(tenant, exclude_task="quality"):
+            raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
+
+    @app.post("/datasets/{dataset_id}/intents", status_code=202)
+    def create_intent(
+        dataset_id: str, req: IntentRequest, p: Principal = Depends(current_principal)
+    ):
+        if datasets.get(p.tenant_id, dataset_id) is None:
+            raise HTTPException(404, "dataset not found")
+        need_ai(p.tenant_id)
+        row = intents.create(p.tenant_id, dataset_id, req.text, p.user_id)
+        return queue_round(p.tenant_id, row)
+
+    @app.get("/intents/{intent_id}")
+    def get_intent(intent_id: str, tenant: str = Depends(get_tenant)):
+        return intent_view(own_intent(intent_id, tenant))
+
+    @app.post("/intents/{intent_id}/answers", status_code=202)
+    def answer_intent(intent_id: str, req: AnswersRequest, tenant: str = Depends(get_tenant)):
+        """Answer the open questions, or (when a proposal is showing) say what to change."""
+        row = own_intent(intent_id, tenant)
+        status = row["status"]
+        if status not in ("needs_clarification", "proposed"):
+            raise IntentConflict("intent_state", f"this intent is {status}; nothing to answer")
+        if row["rounds"] >= MAX_ROUNDS:
+            raise IntentConflict(
+                "too_many_rounds",
+                f"this has used all {MAX_ROUNDS} rounds; confirm it or use the guided form",
+            )
+        open_q = {}
+        if status == "needs_clarification":
+            open_q = {q["id"]: q["text"] for q in row["questions"]}
+        seen: set[str] = set()
+        answers = []
+        for a in req.answers:
+            if a.question_id is not None:
+                if a.question_id not in open_q or a.question_id in seen:
+                    raise HTTPException(422, f"'{a.question_id}' is not an open question")
+                seen.add(a.question_id)
+            answers.append({"question_id": a.question_id, "answer": a.answer,
+                            "question": open_q.get(a.question_id)})  # fmt: skip
+        turn = {
+            "type": "answers",
+            "answers": answers,
+            "issues": [i["message"] for i in row["validation"]] if open_q else [],
+        }
+        need_ai(tenant)
+        moved = intents.start_round(tenant, intent_id, (status,), turn)
+        if moved is None:
+            raise IntentConflict("intent_state", "this intent changed; reload and try again")
+        return queue_round(tenant, moved)
+
+    @app.post("/intents/{intent_id}/retry", status_code=202)
+    def retry_intent(intent_id: str, tenant: str = Depends(get_tenant)):
+        """Run the model call again after it failed (provider down, key replaced ...)."""
+        row = own_intent(intent_id, tenant)
+        if row["status"] != "failed":
+            raise IntentConflict("intent_state", f"this intent is {row['status']}, not failed")
+        need_ai(tenant)
+        moved = intents.start_round(tenant, intent_id, ("failed",), None)
+        if moved is None:
+            raise IntentConflict("intent_state", "this intent changed; reload and try again")
+        return queue_round(tenant, moved)
+
+    @app.post("/intents/{intent_id}/confirm")
+    def confirm_intent(intent_id: str, p: Principal = Depends(current_principal)):
+        """Freeze the task. It is validated again against the data as it is now; what is
+        stored is the validator's TaskSpec, never the model's text."""
+        row = own_intent(intent_id, p.tenant_id)
+        if row["status"] == "confirmed":
+            return intent_view(row)  # confirming twice is harmless
+        if row["status"] != "proposed":
+            raise IntentConflict(
+                "intent_state", f"this intent is {row['status']}; nothing to confirm"
+            )
+        ds = datasets.get(p.tenant_id, row["dataset_id"])
+        if ds is None:
+            raise HTTPException(404, "dataset not found")
+        report = datasets.get_report(p.tenant_id, row["dataset_id"], None, None)
+        proposal = IntentProposal.model_validate(row["proposal"])
+        spec, issues = final_spec(proposal, ds["profile"], report)
+        if spec is None:
+            raise HTTPException(422, [i.model_dump() for i in issues])
+        done = intents.confirm(p.tenant_id, intent_id, spec.model_dump(mode="json"), p.user_id)
+        if done is None:
+            raise IntentConflict("intent_state", "this intent changed; reload and try again")
+        return intent_view(done)
+
+    @app.post("/intents/{intent_id}/cancel")
+    def cancel_intent(intent_id: str, tenant: str = Depends(get_tenant)):
+        row = own_intent(intent_id, tenant)
+        if row["status"] == "cancelled":
+            return intent_view(row)
+        done = intents.cancel(tenant, intent_id)
+        if done is None:
+            raise IntentConflict(
+                "intent_state", f"this intent is {row['status']} and cannot be cancelled"
+            )
+        if row["status"] == "interpreting" and row["job_id"] is not None:
+            queue.request_cancel(row["job_id"])
+        return intent_view(done)
+
     # ---- training jobs --------------------------------------------------
 
     @app.post("/models/train", status_code=202)
     def train(req: TrainRequest, tenant: str = Depends(get_tenant)):
-        row = datasets.get(tenant, req.dataset_id)
+        intent = None
+        if req.intent_id is not None:
+            intent = intents.get(tenant, req.intent_id)
+            if intent is None:
+                raise HTTPException(404, "intent not found")
+            if req.dataset_id is not None and req.dataset_id != intent["dataset_id"]:
+                raise HTTPException(422, "this intent belongs to a different dataset")
+            if intent["status"] != "confirmed":
+                raise IntentConflict(
+                    "intent_not_confirmed",
+                    f"this intent is {intent['status']}; confirm it before training",
+                )
+        dataset_id = intent["dataset_id"] if intent else req.dataset_id
+        row = datasets.get(tenant, dataset_id)
         if row is None:
             raise HTTPException(404, "dataset not found")
-        if req.task_spec is not None:
-            report = datasets.get_report(tenant, req.dataset_id, None, None)
-            issues = validate_task_spec(req.task_spec, row["profile"], report)
+        spec = TaskSpec.model_validate(intent["task_spec"]) if intent else req.task_spec
+        if spec is not None:
+            report = datasets.get_report(tenant, dataset_id, None, None)
+            issues = validate_task_spec(spec, row["profile"], report)
             if issues:
                 raise HTTPException(422, [i.model_dump() for i in issues])
         elif req.target not in [c["name"] for c in row["profile"]["columns"]]:
@@ -483,11 +701,12 @@ def create_app(
         if _over_queue_limit(tenant, exclude_task="quality"):
             raise HTTPException(429, "too many jobs queued or running; wait for some to finish")
         model_id = new_id()
-        job_id = queue.enqueue(
-            "train",
-            {**req.model_dump(mode="json", exclude_none=True), "model_id": model_id},
-            tenant_id=tenant,
-        )
+        if intent:  # the frozen spec is what trains; the experiment will carry the intent id
+            payload = {"dataset_id": dataset_id, "task_spec": spec.model_dump(mode="json"),
+                       "intent_id": intent["id"]}  # fmt: skip
+        else:
+            payload = req.model_dump(mode="json", exclude_none=True)
+        job_id = queue.enqueue("train", {**payload, "model_id": model_id}, tenant_id=tenant)
         return {"job_id": job_id, "model_id": model_id, "status": "todo"}
 
     def own_job(job_id: int, tenant: str) -> dict[str, Any]:

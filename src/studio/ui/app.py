@@ -17,6 +17,7 @@ st.sidebar.caption(f"Signed in as {who['email']} ({who['role']}) in workspace '{
 
 pages = [
     st.Page("studio_page.py", title="Data to model", icon=":material/table_chart:", default=True),
+    st.Page("intent_page.py", title="Describe your goal", icon=":material/chat:"),
     st.Page("settings_page.py", title="Settings: AI provider", icon=":material/tune:"),
 ]
 st.navigation(pages).run()
