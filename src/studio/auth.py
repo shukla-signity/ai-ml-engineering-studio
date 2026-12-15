@@ -7,8 +7,9 @@ brute-force it, so a slow password hash (argon2, bcrypt) would add cost and no s
 Comparison is constant-time.
 
 Roles, within one tenant: owner > admin > member. A user may only grant roles up to
-their own. There is no platform-wide role: tenants are created with the CLI
-(``python -m studio.admin``), by whoever operates the deployment.
+their own. Tenants are created with the CLI (``python -m studio.admin``) by whoever operates
+the deployment. People sign in with email and password (``studio.login``); API keys remain
+for scripts.
 """
 
 import hashlib
@@ -48,7 +49,9 @@ class Principal:
     user_id: str
     email: str
     role: str
-    key_id: str
+    key_id: str | None = None  # set when the request used an API key
+    session_id: str | None = None  # set when it used a sign-in session
+    csrf_token: str | None = None  # a session's token, which state-changing requests must echo
 
     def at_least(self, role: str) -> bool:
         return ROLE_RANK[self.role] >= ROLE_RANK[role]
@@ -222,6 +225,11 @@ class AuthRepo:
             conn.execute(
                 "UPDATE api_keys SET revoked_at = now() "
                 "WHERE user_id = %s AND tenant_id = %s AND revoked_at IS NULL",
+                (user_id, actor.tenant_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = now() WHERE kind = 'tenant_user' "
+                "AND subject_id = %s AND tenant_id = %s AND revoked_at IS NULL",
                 (user_id, actor.tenant_id),
             )
         return True

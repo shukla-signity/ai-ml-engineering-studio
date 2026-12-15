@@ -115,9 +115,10 @@ def test_duplicate_tenant_and_duplicate_email_are_refused(auth: AuthRepo):
         auth.create_tenant("acme", "x", "o2@example.com", None, None)
     with pytest.raises(AuthError, match="already exists"):
         auth.create_user(t.owner, "OWNER@acme.example.com", "member")  # case-insensitive
-    # the same email in a different tenant is a different user
+    # sign-in is by email, so one address is one user across all workspaces
     other = make_tenant(auth, "globex")
-    auth.create_user(other.owner, "owner@acme.example.com", "member")
+    with pytest.raises(AuthError, match="already exists"):
+        auth.create_user(other.owner, "owner@acme.example.com", "member")
 
 
 def test_a_failed_tenant_creation_leaves_nothing_behind(auth: AuthRepo, clean_db):
@@ -210,13 +211,18 @@ def app(clean_db, storage_root):
     return create_app(storage_root, clean_db)
 
 
-def test_health_is_the_only_open_endpoint(app):
+PUBLIC_SIGN_IN = {"/auth/login", "/auth/invites/accept", "/auth/invites/{token}"}
+
+
+def test_health_and_the_sign_in_routes_are_the_only_open_endpoints(app):
     c = TestClient(app)
     assert c.get("/health").status_code == 200
     open_routes = []
     for route in app.routes:
         path = getattr(route, "path", "")
         if path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc", "/health"):
+            continue
+        if path in PUBLIC_SIGN_IN:  # the only other open routes: they are how you get in
             continue
         for method in route.methods - {"HEAD", "OPTIONS"}:
             url = path.replace("{job_id}", "1").replace("{", "").replace("}", "")
@@ -242,7 +248,7 @@ def test_health_is_the_only_open_endpoint(app):
 def test_requests_without_valid_credentials_get_the_same_401(app, headers):
     r = TestClient(app).get("/me", headers=headers)
     assert r.status_code == 401
-    assert r.json() == {"detail": "missing or invalid API key"}
+    assert r.json() == {"detail": "missing or invalid credentials"}
     assert r.headers["www-authenticate"] == "Bearer"
 
 
@@ -263,6 +269,7 @@ def test_me_endpoint(app, auth):
         "user_id": t.owner.user_id,
         "email": "owner@acme.example.com",
         "role": "owner",
+        "auth": "api_key",
     }
 
 

@@ -4,10 +4,12 @@ a worker process does the training, and clients poll GET /jobs/{id}.
 Storage: every dataset and model artifact is an object under
 ``tenants/<tenant>/...``, recorded with its SHA-256 and verified on every read.
 
-Authentication: every endpoint except /health needs ``Authorization: Bearer <api key>``.
-The key identifies a user and therefore exactly one tenant; the tenant is never taken
-from the request body, URL or headers. A resource that belongs to another tenant is
-indistinguishable from one that doesn't exist (404).
+Authentication: every endpoint except /health and the sign-in endpoints (/auth/login and the
+invite links) needs either ``Authorization: Bearer <api key>`` or the session cookie that
+/auth/login sets (state-changing requests with the cookie must also send its token in
+``X-CSRF-Token``). Either way it identifies a user and therefore exactly one tenant; the
+tenant is never taken from the request body, URL or headers. A resource that belongs to
+another tenant is indistinguishable from one that doesn't exist (404).
 
 Known shortcut, replaced in a later phase:
 artifacts are hash-checked but not yet signed (Phase 6).
@@ -27,7 +29,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import psycopg
-from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -63,6 +65,7 @@ from studio.llm.config import (
 )
 from studio.llm.crypto import SecretsError
 from studio.llm.providers import PROVIDERS
+from studio.login import LoginFailed, LoginRepo, TooManyAttempts, constant_time_equals
 from studio.ml.explain import explain as explain_rows
 from studio.ml.reference import input_warnings
 from studio.ml.retrain import decide, spec_time_column, time_extent
@@ -95,6 +98,21 @@ MAX_PREDICT_ROWS = 1000
 class NewUserRequest(BaseModel):
     email: str = Field(max_length=254)
     role: Role = "member"
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=1000)
+
+
+class AcceptInviteRequest(BaseModel):
+    token: str = Field(max_length=100)
+    password: str = Field(max_length=1000)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(max_length=1000)
+    new_password: str = Field(max_length=1000)
 
 
 class NewKeyRequest(BaseModel):
@@ -288,18 +306,60 @@ def create_app(
     intents = IntentRepo(dsn)
     queue = Queue(dsn)
     auth = AuthRepo(dsn)
+    logins = LoginRepo(dsn, settings)
     llm = LLMConfigManager(dsn, settings, llm_transport)
 
-    def current_principal(authorization: str | None = Header(default=None)) -> Principal:
-        """Authenticate the request. Every failure is the same 401, so a caller can't
-        tell a wrong key from a revoked, expired or disabled one."""
-        scheme, _, token = (authorization or "").partition(" ")
-        principal = auth.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+    def current_principal(
+        request: Request, authorization: str | None = Header(default=None)
+    ) -> Principal:
+        """Authenticate the request by API key or by session cookie. Every failure is the
+        same 401, so a caller can't tell a wrong key from a revoked, expired or disabled one.
+        A key in the Authorization header is used if there is one; it needs no CSRF token,
+        because a browser never adds it by itself. A cookie is added by the browser to
+        requests any site can trigger, so changes made with one must echo its CSRF token."""
+        if authorization:
+            scheme, _, token = authorization.partition(" ")
+            principal = auth.authenticate(token.strip()) if scheme.lower() == "bearer" else None
+        else:
+            principal = logins.authenticate_session(
+                request.cookies.get(settings.session_cookie_name, "")
+            )
+            if principal and request.method not in ("GET", "HEAD", "OPTIONS"):
+                sent = request.headers.get("x-csrf-token", "")
+                if not sent or not constant_time_equals(sent, principal.csrf_token or ""):
+                    raise HTTPException(403, "missing or invalid CSRF token")
         if principal is None:
             raise HTTPException(
-                401, "missing or invalid API key", headers={"WWW-Authenticate": "Bearer"}
+                401, "missing or invalid credentials", headers={"WWW-Authenticate": "Bearer"}
             )
         return principal
+
+    def client_ip(request: Request) -> str:
+        if settings.trust_forwarded_for:
+            forwarded = request.headers.get("x-forwarded-for", "").split(",")[-1].strip()
+            if forwarded:
+                return forwarded[:64]
+        return request.client.host if request.client else "unknown"
+
+    def set_session_cookie(response: Response, session) -> None:
+        response.set_cookie(
+            settings.session_cookie_name,
+            session.token,
+            max_age=session.max_age_s,
+            httponly=True,
+            secure=settings.cookie_secure,
+            samesite="lax",
+            path=settings.session_cookie_path,
+        )
+
+    def session_view(p: Principal) -> dict[str, Any]:
+        return {
+            "tenant": p.tenant_id,
+            "user_id": p.user_id,
+            "email": p.email,
+            "role": p.role,
+            "csrf_token": p.csrf_token,
+        }
 
     def get_tenant(principal: Principal = Depends(current_principal)) -> str:
         return principal.tenant_id
@@ -451,7 +511,90 @@ def create_app(
 
     @app.get("/me")
     def me(p: Principal = Depends(current_principal)):
-        return {"tenant": p.tenant_id, "user_id": p.user_id, "email": p.email, "role": p.role}
+        view = {"tenant": p.tenant_id, "user_id": p.user_id, "email": p.email, "role": p.role}
+        # A signed-in browser needs the token to send with its changes; a key holder has none.
+        return (
+            {**view, "auth": "session", "csrf_token": p.csrf_token}
+            if p.session_id
+            else {**view, "auth": "api_key"}
+        )
+
+    # ---- sign in ----------------------------------------------------------
+
+    @app.post("/auth/login")
+    def login(req: LoginRequest, request: Request, response: Response):
+        try:
+            session = logins.login(
+                req.email, req.password, client_ip(request), request.headers.get("user-agent")
+            )
+        except LoginFailed:
+            raise HTTPException(401, "wrong email or password") from None
+        except TooManyAttempts as exc:
+            raise HTTPException(
+                429, str(exc), headers={"Retry-After": str(exc.retry_after_s)}
+            ) from None
+        set_session_cookie(response, session)
+        return session_view(session.principal)
+
+    @app.post("/auth/logout")
+    def logout(request: Request, response: Response, p: Principal = Depends(current_principal)):
+        logins.logout(p, client_ip(request))
+        response.delete_cookie(settings.session_cookie_name, path=settings.session_cookie_path)
+        return {"signed_out": True}
+
+    @app.get("/auth/invites/{token}")
+    def invite_info(token: str):
+        info = logins.invite_info(token)
+        if info is None:
+            raise HTTPException(404, "this invite link is not valid or has expired")
+        return {**info, "expires_at": info["expires_at"].isoformat()}
+
+    @app.post("/auth/invites/accept")
+    def accept_invite(req: AcceptInviteRequest, request: Request, response: Response):
+        session = logins.accept_invite(
+            req.token, req.password, client_ip(request), request.headers.get("user-agent")
+        )
+        set_session_cookie(response, session)
+        return session_view(session.principal)
+
+    @app.post("/auth/password")
+    def change_password(
+        req: ChangePasswordRequest, request: Request, p: Principal = Depends(current_principal)
+    ):
+        logins.change_password(p, req.current_password, req.new_password, client_ip(request))
+        return {"changed": True}
+
+    def _invite_view(i: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "invite_id": i["id"],
+            "email": i["email"],
+            "role": i["role"],
+            "resets_password": bool(i.get("resets_password", i.get("user_id"))),
+            "created_at": i["created_at"].isoformat(),
+            "expires_at": i["expires_at"].isoformat(),
+        }
+
+    @app.get("/invites")
+    def list_invites(p: Principal = Depends(require_admin)):
+        return [_invite_view(i) for i in logins.list_invites(p.tenant_id)]
+
+    @app.post("/invites", status_code=201)
+    def add_invite(req: NewUserRequest, request: Request, p: Principal = Depends(require_admin)):
+        invite, token = logins.create_invite(
+            p.tenant_id, req.email, req.role, p, ip=client_ip(request)
+        )
+        # The only time this link is ever shown.
+        return {**_invite_view(invite), "link": logins.link(token), "token": token}
+
+    @app.delete("/invites/{invite_id}")
+    def cancel_invite(invite_id: str, request: Request, p: Principal = Depends(require_admin)):
+        if not logins.revoke_invite(p, invite_id, client_ip(request)):
+            raise HTTPException(404, "invite not found")
+        return {"invite_id": invite_id, "revoked": True}
+
+    @app.get("/audit")
+    def audit_log(limit: int = 100, p: Principal = Depends(require_admin)):
+        return [{**e, "at": e["at"].isoformat()} for e in logins.audit_log(p.tenant_id, limit)]
 
     @app.get("/users")
     def list_users(p: Principal = Depends(require_admin)):

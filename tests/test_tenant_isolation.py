@@ -47,6 +47,7 @@ def world(app, auth, worker, clean_db):
     ).json()
     member = a.post("/users", json={"email": "m@acme.example.com", "role": "member"}).json()
     key = a.post("/keys", json={"name": "ci"}).json()
+    invite = a.post("/invites", json={"email": "new@acme.example.com", "role": "member"}).json()
     cred = a.post(
         "/llm/credentials", json={"provider": "anthropic", "api_key": "sk-acme-secret-0123456789"}
     ).json()
@@ -68,6 +69,7 @@ def world(app, auth, worker, clean_db):
         "queued_job": queued["job_id"],
         "member": member["user_id"],
         "key": key["key_id"],
+        "invite": invite["invite_id"],
         "cred": cred["credential_id"],
         "intent_id": intent["id"],
         "name": done["model_name"],
@@ -126,6 +128,7 @@ ATTACKS = [
     ("POST", "/models/{name}/alerts/{alert_id}/acknowledge", None),
     ("DELETE", "/users/{member}", None),
     ("DELETE", "/keys/{key}", None),
+    ("DELETE", "/invites/{invite}", None),
     ("PUT", "/llm/credentials/{cred}", {"api_key": "sk-globex-attempt-0123456789"}),
     ("DELETE", "/llm/credentials/{cred}", None),
     ("GET", "/llm/credentials/{cred}/models", None),
@@ -147,6 +150,15 @@ ATTACKS = [
 OWN_SCOPE = {
     ("GET", "/health"),
     ("GET", "/me"),
+    # sign-in: public, or about the caller's own session
+    ("POST", "/auth/login"),
+    ("POST", "/auth/logout"),
+    ("POST", "/auth/password"),
+    ("POST", "/auth/invites/accept"),
+    ("GET", "/auth/invites/{token}"),
+    ("GET", "/invites"),
+    ("POST", "/invites"),
+    ("GET", "/audit"),
     ("GET", "/users"),
     ("POST", "/users"),
     ("GET", "/keys"),
@@ -296,6 +308,9 @@ def test_listings_only_ever_show_the_callers_own_data(world):
     mine = g.post("/datasets", files={"file": ("d.csv", io.BytesIO(csv), "text/csv")}).json()
     assert world["a"].get(f"/datasets/{mine['dataset_id']}").status_code == 404
     assert g.get("/llm/credentials").json() == [] and g.get("/llm/audit").json() == []
+    assert g.get("/invites").json() == []
+    assert {e["action"] for e in g.get("/audit").json()} <= {"login", "invite.created"}
+    assert all("acme" not in repr(e) for e in g.get("/audit").json())
     assert g.get("/llm/active").json() == {"intent": None}
 
 
