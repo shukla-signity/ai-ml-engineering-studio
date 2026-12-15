@@ -26,11 +26,14 @@ from studio.llm.service import LLMService
 from studio.ml.automl import run_experiment
 from studio.ml.automl.run import spec_from_legacy
 from studio.ml.compare import compare_to_champion
+from studio.ml.monitor import Thresholds, analyze
 from studio.ml.taskspec import TaskSpec
 from studio.ml.train import TrainingError
+from studio.monitoring import MonitoringRepo
 from studio.quality import build_report
 from studio.storage.base import IntegrityError, ObjectNotFound, StoredObject
 from studio.storage.objects import ObjectStore
+from studio.versions import ModelVersionRepo
 from studio.worker.queue import Queue
 
 
@@ -59,6 +62,14 @@ class TaskContext:
 
     def save(self, name: str, data: bytes) -> StoredObject:
         return self.store.put(f"{self.prefix}/{name}", data)
+
+
+def _json_default(v: Any) -> Any:
+    if hasattr(v, "item"):  # numpy scalars
+        return v.item()
+    if hasattr(v, "tolist"):
+        return v.tolist()
+    raise TypeError(f"cannot store {type(v).__name__}")
 
 
 def _scalars(d: dict[str, Any]) -> dict[str, Any]:
@@ -130,6 +141,13 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     buf = io.BytesIO()
     joblib.dump(outcome.model, buf)
     ctx.save("model.joblib", buf.getvalue())
+    # What makes a prediction trustworthy: each is its own file, hash-checked when read.
+    # Models trained before these existed simply lack them and serve without.
+    for fname, part in (("uncertainty.json", outcome.uncertainty),
+                        ("reference.json", outcome.reference),
+                        ("card.json", outcome.card)):  # fmt: skip
+        if part is not None:
+            ctx.save(fname, json.dumps(part, default=_json_default).encode())
     cfg = outcome.feature_config
     numeric = list(cfg.get("numeric", []))
     experiment_id = ExperimentRepo(ctx.datasets.dsn).save(
@@ -279,6 +297,57 @@ def interpret_intent_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     )
 
 
+def monitor_task(payload: dict[str, Any], ctx: TaskContext) -> None:
+    """Compare the production version of one model with its training data, from the predictions
+    it served lately. payload: model_name.
+
+    Writes a monitoring run and brings the model's alerts up to date. A run with too little data
+    is recorded as such and leaves the alerts alone. Nothing is retrained or promoted here.
+    """
+    settings = get_settings()
+    name = payload["model_name"]
+    versions = ModelVersionRepo(ctx.datasets.dsn)
+    prod = versions.production(ctx.tenant_id, name)
+    if prod is None:
+        return  # nothing is serving under this name any more
+    ctx.progress(10, "loading the model's training summary")
+    prefix = prod["artifact_key"].rsplit("/", 1)[0]  # the key of model.joblib, minus the file
+    try:
+        meta = json.loads(ctx.store.get(f"{prefix}/meta.json"))
+    except (IntegrityError, ObjectNotFound) as exc:
+        raise PermanentTaskError(f"model files failed verification: {exc}") from exc
+    try:
+        reference = json.loads(ctx.store.get(f"{prefix}/reference.json"))
+    except ObjectNotFound:
+        reference = None  # trained before monitoring existed: only live error can be checked
+    except IntegrityError as exc:
+        raise PermanentTaskError(f"model files failed verification: {exc}") from exc
+
+    repo = MonitoringRepo(ctx.datasets.dsn)
+    ctx.progress(40, "reading logged predictions")
+    rows = repo.window(
+        ctx.tenant_id, prod["model_id"], settings.monitor_window_days, settings.monitor_max_rows
+    )
+    logged = [
+        {"features": r["features"], "prediction": r["prediction"], "actual": r["actual"]}
+        for r in rows
+    ]
+    ctx.progress(60, "comparing with training data")
+    thresholds = Thresholds(
+        psi_warn=settings.monitor_psi_warn,
+        psi_drift=settings.monitor_psi_drift,
+        min_rows=settings.monitor_min_rows,
+        min_actuals=settings.monitor_min_actuals,
+    )
+    result = analyze(reference, meta, logged, thresholds)
+    ctx.progress(90, "saving the report")
+    repo.save_run(ctx.tenant_id, name, prod["model_id"], prod["version"], ctx.job_id, result)
+    if result["status"] == "ok":
+        repo.sync_alerts(ctx.tenant_id, name, prod["model_id"], result["findings"])
+    ctx.save("result.json", json.dumps({"status": result["status"], "drift": result["drift"],
+                                        "findings": len(result["findings"])}).encode())  # fmt: skip
+
+
 def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     """Diagnostic task for tests and failure demos.
 
@@ -301,5 +370,6 @@ TASKS: dict[str, Callable[[dict[str, Any], TaskContext], None]] = {
     "train": train_task,
     "quality": quality_task,
     "interpret_intent": interpret_intent_task,
+    "monitor": monitor_task,
     "sleep": sleep_task,
 }

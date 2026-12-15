@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ class Worker:
         sweep_interval: float = 15,
         poll_interval: float = 1,
         cancel_grace: float = 10,
+        scheduler: Callable[[], None] | None = None,
+        schedule_interval: float = 0,
     ):
         self.queue, self.store = queue, store
         self.child_env = child_env or {}
@@ -50,13 +53,27 @@ class Worker:
         self.sweep_interval = sweep_interval
         self.poll_interval = poll_interval
         self.cancel_grace = cancel_grace
+        # Periodic housekeeping run between jobs (e.g. queueing monitor jobs); 0 = never.
+        self.scheduler = scheduler
+        self.schedule_interval = schedule_interval
 
     # ---- loops ----------------------------------------------------------
 
     def run_forever(self, stop: threading.Event) -> None:
         log.info("worker %s started", self.worker_id)
         last_sweep = 0.0
+        last_schedule = time.monotonic()  # first run after one interval, not at start-up
         while not stop.is_set():
+            if (
+                self.scheduler
+                and self.schedule_interval > 0
+                and time.monotonic() - last_schedule >= self.schedule_interval
+            ):
+                last_schedule = time.monotonic()
+                try:
+                    self.scheduler()
+                except Exception:
+                    log.exception("scheduled housekeeping failed")
             if time.monotonic() - last_sweep >= self.sweep_interval:
                 self.sweep()
                 last_sweep = time.monotonic()

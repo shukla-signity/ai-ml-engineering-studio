@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from studio.api.main import create_app
 from studio.intent.repo import IntentRepo
+from studio.monitoring import MonitoringRepo
 from tests.conftest import Tenant, make_tenant
 from tests.test_train import make_df
 
@@ -52,7 +53,11 @@ def world(app, auth, worker, clean_db):
     intent = IntentRepo(clean_db).create(
         "acme", ds["dataset_id"], "predict spend", acme.owner.user_id
     )
+    alert = {"kind": "drift", "key": "age", "severity": "critical", "message": "m", "details": {}}
+    MonitoringRepo(clean_db).sync_alerts("acme", done["model_name"], done["model_id"], [alert])
+    alert_id = MonitoringRepo(clean_db).alerts("acme", done["model_name"])[0]["id"]
     return {
+        "alert_id": alert_id,
         "a": a,
         "g": g,
         "acme": acme,
@@ -110,6 +115,15 @@ ATTACKS = [
     ("GET", "/models/{model}", None),
     ("GET", "/models/{model}/experiment", None),
     ("POST", "/models/{model}/predict", {"rows": [{"age": 40, "city": "a"}]}),
+    ("POST", "/models/{name}/predict", {"rows": [{"age": 40, "city": "a"}]}),
+    ("GET", "/models/{model}/card", None),
+    ("GET", "/models/{name}/card", None),
+    ("POST", "/models/{model}/actuals", {"actuals": [{"prediction_id": 1, "actual": 1.0}]}),
+    ("POST", "/models/{name}/actuals", {"actuals": [{"prediction_id": 1, "actual": 1.0}]}),
+    ("GET", "/models/{name}/monitoring", None),
+    ("POST", "/models/{name}/monitor", None),
+    ("GET", "/models/{name}/alerts", None),
+    ("POST", "/models/{name}/alerts/{alert_id}/acknowledge", None),
     ("DELETE", "/users/{member}", None),
     ("DELETE", "/keys/{key}", None),
     ("PUT", "/llm/credentials/{cred}", {"api_key": "sk-globex-attempt-0123456789"}),
@@ -139,6 +153,7 @@ OWN_SCOPE = {
     ("POST", "/keys"),
     ("POST", "/datasets"),
     ("GET", "/models"),
+    ("GET", "/alerts"),
     ("GET", "/llm/providers"),
     ("GET", "/llm/credentials"),
     ("POST", "/llm/credentials"),
@@ -198,6 +213,9 @@ GHOSTS = [
     ("GET", "/intents/{intent_id}"),
     ("GET", "/models/{name}/versions"),
     ("GET", "/models/{name}/history"),
+    ("GET", "/models/{name}/monitoring"),
+    ("GET", "/models/{name}/alerts"),
+    ("POST", "/models/{name}/alerts/{alert_id}/acknowledge"),
     ("GET", "/jobs/{job}"),
     ("POST", "/jobs/{queued_job}/cancel"),
     ("GET", "/models/{model}"),
@@ -219,6 +237,7 @@ def test_another_tenants_resource_looks_exactly_like_a_missing_one(world, method
         "cred": "0" * 32,
         "intent_id": "0" * 32,
         "name": "no-such-model",
+        "alert_id": 999999,
         "feature": "intent",
         "job": 999999,
         "queued_job": 999999,
@@ -336,3 +355,14 @@ def test_the_same_model_name_in_another_tenant_never_gets_acmes_champion(world, 
         payload = conn.execute("SELECT payload FROM jobs WHERE id = %s", (t["job_id"],)).fetchone()
     assert "champion_model_id" not in payload[0]
     assert g.get("/models").json() == {"models": []}  # nothing finished for globex yet
+
+
+def test_alerts_and_logged_predictions_stay_inside_their_tenant(world):
+    """globex sees none of acme's alerts, and acme's alert is still open after globex's
+    attempts to acknowledge it."""
+    assert world["g"].get("/alerts").json() == {"alerts": []}
+    live = world["a"].get("/alerts").json()["alerts"]
+    assert [x["alert_id"] for x in live] == [world["alert_id"]] and live[0]["status"] == "open"
+    gone = world["g"].post(f"/models/{world['name']}/alerts/{world['alert_id']}/acknowledge")
+    assert gone.status_code == 404
+    assert world["a"].get("/alerts").json()["alerts"][0]["status"] == "open"

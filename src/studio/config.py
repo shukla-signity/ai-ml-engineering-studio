@@ -31,6 +31,18 @@ class Settings(BaseSettings):
     # much better on the same test rows (0 = "not worse"), in the metric's own units.
     promotion_min_improvement: float = 0.0
 
+    # Live monitoring (Phase 5E). Predictions are logged for drift checks; the worker queues a
+    # monitor job per production model at most every ``monitor_interval_s`` seconds (0 = never).
+    prediction_log_sample_rate: float = 1.0  # share of served rows that are logged, 0 to 1
+    prediction_log_retention_days: float = 30.0
+    monitor_interval_s: float = 3600.0
+    monitor_window_days: float = 7.0
+    monitor_max_rows: int = 5000  # newest logged rows a monitor run looks at
+    monitor_min_rows: int = 100  # fewer than this and a run reports "not enough data"
+    monitor_min_actuals: int = 30
+    monitor_psi_warn: float = 0.10
+    monitor_psi_drift: float = 0.25
+
     # AI provider credentials (Phase 5G). Tenants bring their own provider keys; they are stored
     # encrypted with this master key, which must never be put in the database or in git.
     # Create one with `python -m studio.admin new-secrets-key`. Without it the AI provider
