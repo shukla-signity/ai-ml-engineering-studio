@@ -21,8 +21,8 @@ from psycopg.types.json import Jsonb
 
 from studio.storage.keys import check_id, validate_tenant_id
 
-NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,62}$")
-ID_RE = re.compile(r"^[0-9a-f]{32}$")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,62}")
+ID_RE = re.compile(r"[0-9a-f]{32}")
 
 _COLUMNS = (
     "id, model_name, version, model_id, job_id, experiment_id, dataset_id, task_type, target, "
@@ -46,7 +46,7 @@ class VersionConflict(Exception):
 
 
 def valid_model_name(name: str) -> bool:
-    return bool(NAME_RE.match(name)) and not ID_RE.match(name)
+    return bool(NAME_RE.fullmatch(name)) and not ID_RE.fullmatch(name)
 
 
 def slug(text: str) -> str:

@@ -226,3 +226,13 @@ def test_an_append_queues_the_quality_report_when_uploads_do(
             "SELECT payload->>'dataset_id' FROM jobs WHERE task_name = 'quality' ORDER BY id"
         ).fetchall()
     assert [q[0] for q in queued] == [v1["dataset_id"], v2["dataset_id"]]
+
+
+def test_two_appends_to_the_same_dataset_cannot_fork_its_history(client):
+    v1 = client.post("/datasets", files=csv(base_df(10))).json()
+    first = client.post(f"/datasets/{v1['dataset_id']}/append", files=csv(base_df(5, start=10)))
+    assert first.status_code == 201, first.text
+    second = client.post(f"/datasets/{v1['dataset_id']}/append", files=csv(base_df(5, start=20)))
+    assert second.status_code == 409 and "newest version" in second.json()["detail"]
+    chain = client.get(f"/datasets/{first.json()['dataset_id']}/lineage").json()["versions"]
+    assert [v["version"] for v in chain] == [2, 1]

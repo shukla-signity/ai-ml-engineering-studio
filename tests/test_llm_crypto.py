@@ -68,13 +68,15 @@ def test_old_keys_still_decrypt_after_rotation():
         "key sk-ant-api03-abcdefghijklmnopqrstuv failed",
         "key AIzaSyA1234567890abcdefghijklmnop failed",
         "key xai-abcdefghijklmnop1234 failed",
+        "key gsk_abcdefghijklmnopqrstuvwx failed",
         "token studio_" + "0" * 32 + "_" + "A" * 43,
     ],
 )
 def test_redact_removes_key_shaped_text(text):
     out = redact.redact(text)
     assert "redacted" in out
-    for secret in (KEY, "abcdefghijklmnopqrstuv", "A" * 43, "abcdefghijklmnop1234"):
+    secrets = (KEY, "abcdefghijklmnopqrstuv", "A" * 43, "abcdefghijklmnop1234")
+    for secret in (*secrets, "abcdefghijklmnopqrstuvwx"):
         assert secret not in out
 
 

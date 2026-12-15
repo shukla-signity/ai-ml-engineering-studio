@@ -138,3 +138,24 @@ def test_failure_message_for_killed_child(returncode, tmp_path):
 
     msg = Worker._failure_message(returncode, tmp_path / "missing.log")
     assert "signal 9" in msg and "out of memory" in msg
+
+
+def test_a_failing_heartbeat_does_not_leave_the_child_running(queue, store):
+    import subprocess
+    import sys
+
+    from studio.worker.worker import Worker
+
+    def broken(*_a, **_k):
+        raise RuntimeError("database connection lost")
+
+    queue.heartbeat = broken
+    w = Worker(queue, store, heartbeat_interval=0.1)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        with pytest.raises(RuntimeError):
+            w._supervise(1, 1, proc)
+        assert proc.poll() is not None  # the child was killed, not orphaned
+    finally:
+        if proc.poll() is None:
+            proc.kill()

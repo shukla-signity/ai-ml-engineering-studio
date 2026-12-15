@@ -70,7 +70,7 @@ def _fit(algo: str, params: dict, history: pd.DataFrame, freq: str) -> ForecastM
     if algo in ("naive", "seasonal_naive"):
         return ForecastModel(algo, freq, 0, history)
     cols = feature_columns(history, freq)
-    X, y = supervised_frame(history, freq, step=1)
+    X, y = supervised_frame(history, freq, step=0)
     est = MAKERS[algo](params).fit(X[cols], y)
     return ForecastModel(algo, freq, 0, history, est, cols)
 

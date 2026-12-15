@@ -155,6 +155,28 @@ def test_supervised_labels_are_strictly_after_their_features():
     assert y.iloc[0] == truth
 
 
+def test_a_model_trained_on_step_zero_learns_what_recursive_forecasting_asks():
+    # recursive_forecast gives the features of period T (lags up to T-1, calendar of T) and
+    # wants y[T]; training pairs must therefore be (features of T, y[T]).
+    s = resample_series(sales(), "day", "units", "D")
+    X, y = supervised_frame(s, "D", step=0)
+    assert (X["target_ds"] == X["ds"]).all()
+    row = X.dropna(subset=["lag_1"]).iloc[3]
+    prev = s[s["ds"] == row["ds"] - pd.Timedelta(days=1)]["y"].iloc[0]
+    assert row["lag_1"] == prev
+    assert y[X.index == row.name].iloc[0] == s[s["ds"] == row["ds"]]["y"].iloc[0]
+
+
+def test_a_lag_model_forecasts_the_next_value_of_a_straight_line_not_the_one_after():
+    from studio.ml.automl import forecasting
+
+    ds = pd.date_range("2024-01-01", periods=120, freq="D")
+    s = pd.DataFrame({SERIES: "all", "ds": ds, "y": 10.0 * np.arange(120)})
+    model = forecasting._fit("ridge_lags", {"alpha": 1e-6}, s, "D")
+    nxt = forecasting._predict(model, s, "D", 1)
+    assert abs(nxt["y"].iloc[0] - 1200.0) < 3  # the last value is 1190; the next is 1200
+
+
 def test_recursive_forecast_extends_history_period_by_period():
     s = resample_series(sales(), "day", "units", "D")
     cols = ["lag_1", "lag_7"]

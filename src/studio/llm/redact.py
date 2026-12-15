@@ -15,6 +15,7 @@ PATTERNS = [
     re.compile(r"\bsk-[A-Za-z0-9_-]{12,}"),  # Anthropic, OpenAI, OpenRouter
     re.compile(r"\bAIza[A-Za-z0-9_-]{20,}"),  # Google
     re.compile(r"\bxai-[A-Za-z0-9_-]{12,}"),  # xAI
+    re.compile(r"\bgsk_[A-Za-z0-9]{12,}"),  # Groq
 ]
 MASK = "[redacted]"
 

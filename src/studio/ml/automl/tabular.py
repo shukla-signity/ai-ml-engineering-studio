@@ -131,7 +131,7 @@ def _tune(cand: Candidate, pipe, X, y, groups, cv, scoring, task, tune: bool):
     fit_kw = {"groups": groups} if groups is not None else {}
     if not space:
         res = cross_validate(
-            pipe, X, y, cv=cv, scoring=scoring, return_train_score=True, params=fit_kw or None
+            pipe, X, y, groups=groups, cv=cv, scoring=scoring, return_train_score=True
         )
         return (
             {},
@@ -160,7 +160,9 @@ def _gap(train: float, cv: float) -> float:
     return max(0.0, train - cv) / max(abs(cv), 1e-9)
 
 
-def _choose(results: list[CandidateResult], metric: str) -> tuple[CandidateResult, list[str]]:
+def _choose(
+    results: list[CandidateResult], metric: str, n_folds: int = 5
+) -> tuple[CandidateResult, list[str]]:
     """Rank by adjusted score; among models within one standard error of the best, take
     the simplest. The baseline never wins: it is the yardstick."""
     pool = [r for r in results if r.status == "done" and r.id != "baseline"]
@@ -170,7 +172,7 @@ def _choose(results: list[CandidateResult], metric: str) -> tuple[CandidateResul
     for i, r in enumerate(pool, 1):
         r.rank = i
     best = pool[0]
-    se = (best.cv_std or 0.0) / np.sqrt(5)
+    se = (best.cv_std or 0.0) / np.sqrt(n_folds)
     near = [r for r in pool if r.adjusted >= best.adjusted - se]
     pick = min(near, key=lambda r: (BY_ID[r.id].complexity, -r.adjusted))
     why = [
@@ -370,7 +372,7 @@ def run_tabular(
         res.peak_rss_mb = round(_rss_mb(), 1)
         results.append(res)
 
-    winner, reasons = _choose(results, metric)
+    winner, reasons = _choose(results, metric, k)
     by_id = {c.id: c for c in cands}
 
     progress(88, "checking segments")

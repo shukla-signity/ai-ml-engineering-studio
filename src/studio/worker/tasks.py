@@ -7,6 +7,7 @@ result "counts": the worker does that with a compare-and-set in the database.
 
 import io
 import json
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -70,6 +71,25 @@ def _json_default(v: Any) -> Any:
     if hasattr(v, "tolist"):
         return v.tolist()
     raise TypeError(f"cannot store {type(v).__name__}")
+
+
+def _finite(obj: Any) -> Any:
+    """The same value with NaN and Infinity replaced by None, numpy values unwrapped."""
+    if isinstance(obj, dict):
+        return {k: _finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v) for v in obj]
+    if hasattr(obj, "tolist") and not isinstance(obj, (str, bytes)):
+        return _finite(obj.tolist())
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
+
+
+def dumps_json(obj: Any) -> bytes:
+    """Strict JSON for stored files. ``json.dumps`` writes NaN/Infinity, which is not JSON:
+    other readers (and our own API's response encoder) reject it."""
+    return json.dumps(_finite(obj), default=_json_default, allow_nan=False).encode()
 
 
 def _scalars(d: dict[str, Any]) -> dict[str, Any]:
@@ -147,7 +167,7 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
                         ("reference.json", outcome.reference),
                         ("card.json", outcome.card)):  # fmt: skip
         if part is not None:
-            ctx.save(fname, json.dumps(part, default=_json_default).encode())
+            ctx.save(fname, dumps_json(part))
     cfg = outcome.feature_config
     numeric = list(cfg.get("numeric", []))
     experiment_id = ExperimentRepo(ctx.datasets.dsn).save(
@@ -181,7 +201,7 @@ def train_task(payload: dict[str, Any], ctx: TaskContext) -> None:
         "intent_id": payload.get("intent_id"),
         "model_name": payload.get("model_name"),
     }
-    ctx.save("meta.json", json.dumps(meta).encode())  # last: it marks the attempt complete
+    ctx.save("meta.json", dumps_json(meta))  # last: it marks the attempt complete
 
 
 def quality_task(payload: dict[str, Any], ctx: TaskContext) -> None:
@@ -344,8 +364,8 @@ def monitor_task(payload: dict[str, Any], ctx: TaskContext) -> None:
     repo.save_run(ctx.tenant_id, name, prod["model_id"], prod["version"], ctx.job_id, result)
     if result["status"] == "ok":
         repo.sync_alerts(ctx.tenant_id, name, prod["model_id"], result["findings"])
-    ctx.save("result.json", json.dumps({"status": result["status"], "drift": result["drift"],
-                                        "findings": len(result["findings"])}).encode())  # fmt: skip
+    ctx.save("result.json", dumps_json({"status": result["status"], "drift": result["drift"],
+                                        "findings": len(result["findings"])}))  # fmt: skip
 
 
 def sleep_task(payload: dict[str, Any], ctx: TaskContext) -> None:
