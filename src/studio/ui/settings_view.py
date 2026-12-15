@@ -66,8 +66,9 @@ def render(call: Callable[..., Any], me: dict[str, Any]) -> None:
     if not info["encryption_ready"]:
         st.error(
             "This server has no encryption key for stored API keys (STUDIO_SECRETS_KEY), so "
-            "provider keys cannot be saved. Ask whoever runs the server to set one: "
-            "`python -m studio.admin new-secrets-key`."
+            "provider keys cannot be saved yet. To fix it, on the machine that runs the server: "
+            "run `python -m studio.admin setup-secrets`, then restart the API and reload this "
+            "page. (It writes a new key into `.env` and never replaces an existing one.)"
         )
         return
 

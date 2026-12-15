@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ class Worker:
         sweep_interval: float = 15,
         poll_interval: float = 1,
         cancel_grace: float = 10,
+        scheduler: Callable[[], None] | None = None,
+        schedule_interval: float = 0,
     ):
         self.queue, self.store = queue, store
         self.child_env = child_env or {}
@@ -50,13 +53,27 @@ class Worker:
         self.sweep_interval = sweep_interval
         self.poll_interval = poll_interval
         self.cancel_grace = cancel_grace
+        # Periodic housekeeping run between jobs (e.g. queueing monitor jobs); 0 = never.
+        self.scheduler = scheduler
+        self.schedule_interval = schedule_interval
 
     # ---- loops ----------------------------------------------------------
 
     def run_forever(self, stop: threading.Event) -> None:
         log.info("worker %s started", self.worker_id)
         last_sweep = 0.0
+        last_schedule = time.monotonic()  # first run after one interval, not at start-up
         while not stop.is_set():
+            if (
+                self.scheduler
+                and self.schedule_interval > 0
+                and time.monotonic() - last_schedule >= self.schedule_interval
+            ):
+                last_schedule = time.monotonic()
+                try:
+                    self.scheduler()
+                except Exception:
+                    log.exception("scheduled housekeeping failed")
             if time.monotonic() - last_sweep >= self.sweep_interval:
                 self.sweep()
                 last_sweep = time.monotonic()
@@ -164,20 +181,27 @@ class Worker:
         'exited', 'cancelled' or 'lost' (lease taken away)."""
         next_beat = 0.0
         terminated_at: float | None = None
-        while proc.poll() is None:
-            now = time.monotonic()
-            if now >= next_beat:
-                next_beat = now + self.heartbeat_interval
-                flag = self.queue.heartbeat(job_id, attempt, self.worker_id)
-                if flag is None:
-                    self._kill(proc)
-                    return "lost"
-                if flag and terminated_at is None:
-                    proc.terminate()
-                    terminated_at = now
-            if terminated_at is not None and now - terminated_at > self.cancel_grace:
-                proc.kill()
-            time.sleep(0.1)
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now >= next_beat:
+                    next_beat = now + self.heartbeat_interval
+                    flag = self.queue.heartbeat(job_id, attempt, self.worker_id)
+                    if flag is None:
+                        self._kill(proc)
+                        return "lost"
+                    if flag and terminated_at is None:
+                        proc.terminate()
+                        terminated_at = now
+                if terminated_at is not None and now - terminated_at > self.cancel_grace:
+                    proc.kill()
+                time.sleep(0.1)
+        except BaseException:
+            # A failed heartbeat (the database dropped, say) must not leave the child running:
+            # the sweeper would requeue the job and the work would run twice, side by side.
+            if proc.poll() is None:
+                self._kill(proc)
+            raise
         return "cancelled" if terminated_at is not None else "exited"
 
     @staticmethod

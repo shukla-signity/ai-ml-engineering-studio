@@ -4,7 +4,7 @@ A multi-tenant ML platform: upload tabular data, train models as background jobs
 store signed model artifacts, and serve predictions from a hardened inference service.
 Built as a learning project, phase by phase.
 
-> Status: Phase 5D (model versions, promotion, rollback, retraining), 5H (describe your goal in words) and 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
+> Status: Phase 5E (uncertainty, explanations, model card, monitoring), 5D (model versions, promotion, rollback, retraining), 5H (describe your goal in words) and 5G (AI provider settings) on top of 5A-5C (quality report, task specs and
 > features, AutoML with experiment tracking) and Phase 4 (API-key auth, tenants and roles,
 > per-tenant job limits). See `docs/architecture-spikes-report.md` for the evidence
 > behind the architecture decisions.
@@ -51,10 +51,12 @@ nearly empty, leaking the target) are listed in `excluded_columns`. Details:
 
 ## AI provider (optional)
 
-Admins can connect an AI provider (Anthropic Claude, Google Gemini, xAI Grok, OpenRouter or a
-local Ollama) in the UI under *Settings: AI provider*, or through `/llm/...`. Each workspace
-brings its own key; keys are encrypted at rest with `STUDIO_SECRETS_KEY` (create one with
-`python -m studio.admin new-secrets-key` and put it in `.env`) and are never shown again, only
+Admins can connect an AI provider (Anthropic Claude, OpenAI, Google Gemini, xAI Grok, Mistral,
+Groq, DeepSeek, Together AI, OpenRouter or a local Ollama) in the UI under *Settings: AI
+provider*, or through `/llm/...`. Anything else is usually reachable through OpenRouter. Each
+workspace brings its own key; keys are encrypted at rest with `STUDIO_SECRETS_KEY`. The first
+time, run `python -m studio.admin setup-secrets` (it writes the key into `.env` and never
+replaces an existing one), restart the API, and open Settings. Keys are never shown again, only
 their last four characters. The provider will only ever see column names and summary statistics,
 never rows, and only proposes; AutoML still picks the model and you confirm. Details:
 `docs/decisions/0008-llm-provider-layer.md`, `0009-credential-encryption.md`.
@@ -82,6 +84,38 @@ and counted, a new dataset version that points at the old one), ask `GET
 /models/{name}/retrain-check` whether the new data justifies it, and `POST /models/{name}/retrain`
 trains the next version. Details and limits: `docs/decisions/0011-model-versions-and-retraining.md`.
 
+## Trusting a prediction, and watching it
+
+`POST /models/{name-or-id}/predict` returns, next to each prediction: calibrated class
+probabilities (classification) or a 90% interval (regression; per step for forecasts), the
+`warnings` for inputs the model was not trained for (a value outside the training range, an
+unseen category, text in a number column, a missing input), and with `"explain": true` the
+columns that pushed that row up or down. `GET /models/{ref}/card` is the model card: important
+columns, the gain over the baseline, whether more data would help, weak groups, limitations.
+Every served row is logged (`prediction_id`); report what really happened with `POST
+/models/{ref}/actuals`. A monitor job (every `STUDIO_MONITOR_INTERVAL_S` in the worker, or `POST
+/models/{ref}/monitor`) compares live inputs and outputs with the training data, measures live
+error from the actuals, and keeps `GET /models/{ref}/alerts` up to date. Drift feeds
+`retrain-check`; an alert never retrains or promotes anything. Details and limits:
+`docs/decisions/0012-uncertainty-explanations-monitoring.md`.
+
+## The dashboard
+
+The Streamlit app has one page per question a business owner asks. It only talks to the API
+(never the database), so it shows exactly what the API enforces: your role, your tenant.
+
+| Page | Answers |
+|---|---|
+| Dataset analysis | Is this data good enough, and what will the platform do about the problems? |
+| Experiments | Which algorithms were tried, how did each score on unseen data, and did the winner pass the promotion checks? |
+| Model performance | How much better than a trivial guess? Did it memorise? How far to trust its probabilities or ranges? Where is it weak? Is live data drifting? |
+| Model management | Which version serves? Promote, roll back (admins), retrain check, alerts, history. |
+| Predictions | One case or a CSV, with chances or a range, what drove the answer, and a way to report what really happened. |
+
+Text that comes from your data or the AI is always shown as plain text. Members can look at
+everything but cannot promote, roll back or acknowledge alerts. Nothing is retrained or
+replaced automatically. Design notes: `docs/decisions/0013-dashboard.md`.
+
 ## How jobs work
 
 `POST /models/train` returns `202` with a `job_id`. A worker claims the job with
@@ -103,7 +137,7 @@ Details: `docs/decisions/0003-storage-and-datasets.md`.
 
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
+- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `monitoring.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log

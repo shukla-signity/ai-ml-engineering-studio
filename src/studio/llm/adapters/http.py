@@ -71,7 +71,9 @@ def raise_for_status(response: httpx.Response, *, what: str) -> None:
     raise BadRequest(f"the provider refused the request ({detail})")
 
 
-def send(client: httpx.Client, method: str, url: str, *, what: str, **kw: Any) -> dict[str, Any]:
+def send(
+    client: httpx.Client, method: str, url: str, *, what: str, list_ok: bool = False, **kw: Any
+) -> Any:
     try:
         response = client.request(method, url, **kw)
     except httpx.TimeoutException as exc:
@@ -83,7 +85,7 @@ def send(client: httpx.Client, method: str, url: str, *, what: str, **kw: Any) -
         body = response.json()
     except ValueError:
         raise InvalidResponse(f"the provider's {what} reply was not JSON") from None
-    if not isinstance(body, dict):
+    if not isinstance(body, dict) and not (list_ok and isinstance(body, list)):
         raise InvalidResponse(f"the provider's {what} reply had an unexpected shape")
     return body
 

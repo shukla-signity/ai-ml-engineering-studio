@@ -408,6 +408,31 @@ def test_a_model_that_ignores_the_confirmed_definition_is_asked_again():
     assert decide(churn(), answered("def:inactivity_churn"), rounds=2).status == "proposed"
 
 
+def _answered_with(text, qid="def:inactivity_churn"):
+    return [
+        {"type": "request", "text": "hi"},
+        {"type": "answers", "answers": [{"question_id": qid, "answer": text}]},
+    ]
+
+
+def test_a_value_inside_a_longer_number_does_not_count_as_confirmed():
+    drifted = churn()
+    drifted.label_recipe_params = {**CHURN, "window_days": 7}  # the person said 70
+    d = decide(drifted, _answered_with("No purchase for 70 days"), rounds=2)
+    assert d.status == "needs_clarification" and d.questions[0].id == "def:inactivity_churn"
+
+
+def test_only_the_answer_to_the_definition_question_confirms_the_definition():
+    turns = [
+        {"type": "request", "text": "hi"},
+        {"type": "answers", "answers": [
+            {"question_id": "def:inactivity_churn", "answer": "No purchase for 60 days"},
+            {"question_id": "other", "answer": "we have 30 customers"}]},
+    ]  # fmt: skip
+    d = decide(churn(), turns, rounds=2)  # the model proposes 30; the answer said 60
+    assert d.status == "needs_clarification"
+
+
 def test_the_amount_column_cannot_also_be_the_target():
     d = decide(proposal(task_type="regression", target_column="amount", amount_column="amount"))
     assert any(i.code == "role_clash" for i in d.issues)

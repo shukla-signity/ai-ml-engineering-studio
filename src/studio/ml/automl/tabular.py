@@ -26,10 +26,12 @@ from sklearn.model_selection import HalvingRandomSearchCV, RandomizedSearchCV, c
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from studio.ml import modelcard, uncertainty
 from studio.ml.automl import metrics as M
 from studio.ml.automl import splits
 from studio.ml.automl.candidates import BY_ID, SEED, Candidate, select_candidates, space_for
 from studio.ml.features import FeatureConfig, build_preprocessor, plan_features
+from studio.ml.reference import build_reference
 from studio.ml.train import MIN_ROWS, TrainingError
 
 # sklearn 1.10 renames LogisticRegression's C; the old name still works on every version
@@ -91,6 +93,10 @@ class Outcome:
     # The untouched test rows (features, target). Kept in memory only, so a retrained model's
     # challenger and the model in production can be scored on exactly the same rows. Never saved.
     holdout: tuple[pd.DataFrame, pd.Series] | None = None
+    # What makes a prediction trustworthy; each is stored next to the model as its own file.
+    uncertainty: dict[str, Any] | None = None  # calibration (classes) or interval (regression)
+    reference: dict[str, Any] | None = None  # training-data summary for drift checks
+    card: dict[str, Any] | None = None  # the model card
 
 
 def _rss_mb() -> float:
@@ -125,7 +131,7 @@ def _tune(cand: Candidate, pipe, X, y, groups, cv, scoring, task, tune: bool):
     fit_kw = {"groups": groups} if groups is not None else {}
     if not space:
         res = cross_validate(
-            pipe, X, y, cv=cv, scoring=scoring, return_train_score=True, params=fit_kw or None
+            pipe, X, y, groups=groups, cv=cv, scoring=scoring, return_train_score=True
         )
         return (
             {},
@@ -154,7 +160,9 @@ def _gap(train: float, cv: float) -> float:
     return max(0.0, train - cv) / max(abs(cv), 1e-9)
 
 
-def _choose(results: list[CandidateResult], metric: str) -> tuple[CandidateResult, list[str]]:
+def _choose(
+    results: list[CandidateResult], metric: str, n_folds: int = 5
+) -> tuple[CandidateResult, list[str]]:
     """Rank by adjusted score; among models within one standard error of the best, take
     the simplest. The baseline never wins: it is the yardstick."""
     pool = [r for r in results if r.status == "done" and r.id != "baseline"]
@@ -164,7 +172,7 @@ def _choose(results: list[CandidateResult], metric: str) -> tuple[CandidateResul
     for i, r in enumerate(pool, 1):
         r.rank = i
     best = pool[0]
-    se = (best.cv_std or 0.0) / np.sqrt(5)
+    se = (best.cv_std or 0.0) / np.sqrt(n_folds)
     near = [r for r in pool if r.adjusted >= best.adjusted - se]
     pick = min(near, key=lambda r: (BY_ID[r.id].complexity, -r.adjusted))
     why = [
@@ -239,6 +247,47 @@ def _gate(task, metric, winner: CandidateResult, test, base_test, n_test) -> dic
     add("test_size", n_test >= MIN_ROWS, n_test, MIN_ROWS, f"The test set has {n_test} rows.",
         " That is too few to judge a model.")  # fmt: skip
     return {"passed": all(c["status"] != "fail" for c in checks), "checks": checks}
+
+
+def _extras(
+    *, task, metric, best, cfg, scoring, classes, X_tr, y_tr, g_tr, cv, X_te, y_te, oof,
+    oof_proba, test, base_test, segments, gate, split, seconds_left,
+) -> dict[str, Any]:  # fmt: skip
+    """Uncertainty, the drift reference and the model card. None of it can fail a run: a part
+    that cannot be built says so instead."""
+    clf = task in ("binary", "multiclass")
+    try:
+        if clf:
+            te_proba = best.predict_proba(X_te)
+            unc = uncertainty.fit_calibration(
+                y_tr.to_numpy(), oof_proba, [_plain(c) for c in classes], y_te.to_numpy(), te_proba
+            )
+            served = uncertainty.apply_calibration(unc, oof_proba)
+            ref_served = served[:, 1] if task == "binary" else np.asarray(classes)[served.argmax(1)]
+        else:
+            oof_f = oof.astype(float)
+            unc = uncertainty.fit_interval(y_tr.to_numpy(), oof_f, y_te.to_numpy(),
+                                           best.predict(X_te))  # fmt: skip
+            ref_served = oof_f
+    except Exception as exc:
+        unc = uncertainty.unavailable(f"{type(exc).__name__}: {str(exc)[:120]}")
+        ref_served = None
+    try:
+        if ref_served is None:
+            raise ValueError("no out-of-fold predictions")
+        reference = build_reference(
+            X_tr, cfg, task=task, served=ref_served,
+            classes=[_plain(c) for c in classes] if classes else None, pipeline=best,
+        )  # fmt: skip
+    except Exception as exc:
+        reference = {"status": "unavailable", "reason": f"{type(exc).__name__}: {str(exc)[:120]}"}
+    card = modelcard.build_card(
+        task=task, metric=metric, seed=SEED, best=best, scoring=scoring, X_tr=X_tr, y_tr=y_tr,
+        g_tr=g_tr, cv=cv, X_te=X_te, y_te=y_te, test=test, baseline=base_test,
+        segments=segments, gate=gate, split=split, unc=None if clf else unc,
+        calibration=unc if clf else None, seconds_left=seconds_left,
+    )  # fmt: skip
+    return {"uncertainty": unc, "reference": reference, "card": card}
 
 
 def run_tabular(
@@ -323,7 +372,7 @@ def run_tabular(
         res.peak_rss_mb = round(_rss_mb(), 1)
         results.append(res)
 
-    winner, reasons = _choose(results, metric)
+    winner, reasons = _choose(results, metric, k)
     by_id = {c.id: c for c in cands}
 
     progress(88, "checking segments")
@@ -331,8 +380,13 @@ def run_tabular(
         **{f"model__{k_}": v for k_, v in params_by_id[winner.id].items()}
     )
     oof = np.empty(len(y_tr), dtype=object)
+    oof_proba = np.zeros((len(y_tr), len(classes))) if clf else None
     for a, b in cv.split(X_tr, y_tr, **fit_kw):
-        oof[b] = clone(best).fit(X_tr.iloc[a], y_tr.iloc[a]).predict(X_tr.iloc[b])
+        fold = clone(best).fit(X_tr.iloc[a], y_tr.iloc[a])
+        oof[b] = fold.predict(X_tr.iloc[b])
+        if clf:
+            seen = [classes.index(c) for c in fold.classes_]
+            oof_proba[np.ix_(b, seen)] = fold.predict_proba(X_tr.iloc[b])
     y_arr = y_tr.to_numpy()
     segments = _segments(X_tr, y_arr, oof if clf else oof.astype(float), cfg, task)
 
@@ -351,6 +405,14 @@ def run_tabular(
             f"{w['column']} = {w['value']} ({w['metric']} {w['value_score']:.3f} vs "
             f"{w['overall']:.3f}).",
         })  # fmt: skip
+    extras = _extras(
+        task=task, metric=metric, best=best, cfg=cfg, scoring=scoring, classes=classes,
+        X_tr=X_tr, y_tr=y_tr, g_tr=g_tr, cv=cv, X_te=X_te, y_te=y_te, oof=oof,
+        oof_proba=oof_proba, test=test, base_test=base_test, segments=segments, gate=gate,
+        split={"n_rows": len(X), "n_train": len(X_tr), "n_test": len(X_te),
+               "grouped": groups is not None},
+        seconds_left=time_budget_s - (time.monotonic() - started),
+    )  # fmt: skip
     return Outcome(
         task=task,
         primary_metric=metric,
@@ -383,4 +445,5 @@ def run_tabular(
         classes=[_plain(c) for c in classes] if classes else None,
         input_columns=cfg.input_columns,
         holdout=(X_te, y_te),
+        **extras,
     )

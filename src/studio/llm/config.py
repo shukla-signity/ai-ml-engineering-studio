@@ -594,12 +594,12 @@ class LLMConfigManager:
             for r in rows:
                 plain = self._decrypt(r)
                 sealed = box.encrypt(plain, r["tenant_id"], r["id"])
-                conn.execute(
+                rows_updated = conn.execute(
                     "UPDATE llm_credentials SET ciphertext = %s, nonce = %s, key_version = %s "
-                    "WHERE id = %s AND tenant_id = %s",
-                    (*sealed, r["id"], r["tenant_id"]),
-                )
-                changed += 1
+                    "WHERE id = %s AND tenant_id = %s AND ciphertext = %s",
+                    (*sealed, r["id"], r["tenant_id"], r["ciphertext"]),
+                ).rowcount  # 0 when the key was rotated meanwhile: keep the newer one
+                changed += rows_updated
         return changed
 
 

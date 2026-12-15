@@ -48,12 +48,51 @@ PROVIDERS: dict[str, Provider] = {
         ),
         Provider("grok", "xAI Grok", "openai_compat", "https://api.x.ai/v1"),
         Provider(
+            "openai",
+            "OpenAI",
+            "openai_compat",
+            "https://api.openai.com/v1",
+            note="Structured output through a JSON schema.",
+        ),
+        Provider(
+            "mistral",
+            "Mistral",
+            "openai_compat",
+            "https://api.mistral.ai/v1",
+            note="Structured output through a JSON schema.",
+        ),
+        Provider(
+            "groq",
+            "Groq",
+            "openai_compat",
+            "https://api.groq.com/openai/v1",
+            supports_json_schema=False,  # only some models; JSON mode + validation is safe on all
+            note="Fast hosted open models. Replies are validated, whatever the model.",
+        ),
+        Provider(
+            "deepseek",
+            "DeepSeek",
+            "openai_compat",
+            "https://api.deepseek.com",
+            supports_json_schema=False,  # JSON mode only; validation always runs
+            note="Replies are validated, whatever the model.",
+        ),
+        Provider(
+            "together",
+            "Together AI",
+            "openai_compat",
+            "https://api.together.ai/v1",
+            supports_json_schema=False,  # varies by model; JSON mode + validation is safe on all
+            note="Many open models behind one key. Replies are validated, whatever the model.",
+        ),
+        Provider(
             "openrouter",
             "OpenRouter",
             "openai_compat",
             "https://openrouter.ai/api/v1",
             supports_json_schema=False,  # depends on the routed model; validation always runs
-            note="Many models behind one key. Replies are validated, whatever the model.",
+            note="Hundreds of models behind one key, so anything not listed here is likely "
+            "available through it. Replies are validated, whatever the model.",
         ),
         Provider(
             "ollama",

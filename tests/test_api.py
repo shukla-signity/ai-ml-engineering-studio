@@ -152,7 +152,10 @@ def test_train_is_a_background_job_then_predict(client, worker, store):
 
     # Artifacts live in the attempt-scoped, tenant-scoped prefix, each with a recorded hash.
     prefix = attempt_prefix("acme", job_id, 1)
-    assert store.backend.list_keys(prefix) == [f"{prefix}/meta.json", f"{prefix}/model.joblib"]
+    assert store.backend.list_keys(prefix) == [
+        f"{prefix}/{f}"
+        for f in ("card.json", "meta.json", "model.joblib", "reference.json", "uncertainty.json")
+    ]
     assert all(store.registry.get(k) for k in store.backend.list_keys(prefix))
 
     r = client.post(
@@ -162,6 +165,11 @@ def test_train_is_a_background_job_then_predict(client, worker, store):
     assert r.status_code == 200
     a, b = r.json()["predictions"]
     assert a > b  # city "a" adds ~200 in the synthetic data
+    # Each row also carries a 90% interval, and the old `predictions` list is unchanged.
+    first = r.json()["results"][0]
+    assert first["prediction"] == a
+    assert first["interval"]["lower"] <= a <= first["interval"]["upper"]
+    assert first["interval"]["coverage"] == 0.9 and first["prediction_id"] > 0
 
 
 def test_unusable_data_fails_the_job_with_a_clear_reason_and_no_retry(client, worker):
@@ -197,6 +205,38 @@ def test_predict_rejects_unrelated_columns(client, worker):
     _, started = trained(client, worker)
     r = client.post(f"/models/{started['model_id']}/predict", json={"rows": [{"zzz": 1}]})
     assert r.status_code == 422
+
+
+def test_a_missing_model_file_is_a_clear_409_not_a_500(client, worker, store):
+    _, started = trained(client, worker)
+    model_id = started["model_id"]
+    prefix = attempt_prefix("acme", started["job_id"], 1)
+    store.delete(f"{prefix}/model.joblib")
+    r = client.post(f"/models/{model_id}/predict", json={"rows": [{"age": 40, "city": "a"}]})
+    assert r.status_code == 409 and r.json()["code"] == "missing"
+
+
+def test_a_huge_body_is_refused_before_authentication(app):
+    r = TestClient(app).post(
+        "/datasets",
+        content=b"",
+        headers={
+            "content-type": "multipart/form-data; boundary=x",
+            "content-length": str(api.MAX_UPLOAD_BYTES * 3),
+        },
+    )
+    assert r.status_code == 413  # not 401: it never got as far as reading the body
+
+
+@pytest.mark.parametrize(
+    "value", ["inf", "-inf", "Infinity", "nan", {"a": 1}, [1, 2], "not a number"]
+)
+def test_predict_never_answers_500_for_odd_numeric_values(client, worker, value):
+    _, started = trained(client, worker)
+    r = client.post(
+        f"/models/{started['model_id']}/predict", json={"rows": [{"age": value, "city": "a"}]}
+    )
+    assert r.status_code in (200, 422), r.text  # imputed or refused, never a 500
 
 
 @pytest.mark.parametrize("bad", ["../../etc/passwd", "..%2F..%2Fx", "ABC", "g" * 32])

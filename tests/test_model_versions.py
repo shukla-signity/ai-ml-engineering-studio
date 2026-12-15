@@ -156,6 +156,7 @@ def test_default_names_and_name_rules():
     assert valid_model_name("spend-model.v2") and not valid_model_name("Spend")
     assert not valid_model_name("a" * 64) and not valid_model_name("0123456789abcdef" * 2)
     assert not valid_model_name("-x") and not valid_model_name("")
+    assert not valid_model_name("x\n") and not valid_model_name(("0123456789abcdef" * 2) + "\n")
 
 
 # ---- promotion -----------------------------------------------------------------------

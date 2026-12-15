@@ -17,12 +17,16 @@ import hashlib
 import io
 import json
 import logging
+import math
+import random
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import joblib
+import numpy as np
 import pandas as pd
+import psycopg
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -30,6 +34,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 import studio
+from studio.api.limits import BodyLimitMiddleware
 from studio.append import AppendRejected, combine
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
@@ -58,10 +63,14 @@ from studio.llm.config import (
 )
 from studio.llm.crypto import SecretsError
 from studio.llm.providers import PROVIDERS
+from studio.ml.explain import explain as explain_rows
+from studio.ml.reference import input_warnings
 from studio.ml.retrain import decide, spec_time_column, time_extent
 from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
-from studio.storage.base import IntegrityError
+from studio.ml.uncertainty import apply_calibration, apply_forecast_interval, apply_interval
+from studio.monitoring import MonitoringRepo
+from studio.storage.base import IntegrityError, ObjectNotFound
 from studio.storage.keys import InvalidIdError, check_id, new_id, tenant_key, tenant_of
 from studio.storage.local import LocalBackend
 from studio.storage.objects import ObjectStore
@@ -203,6 +212,17 @@ class RetrainRequest(BaseModel):
 
 class PredictRequest(BaseModel):
     rows: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_PREDICT_ROWS)
+    explain: bool = False  # add the top contributing columns for each row (at most 100 rows)
+    top_k: int = Field(default=5, ge=1, le=20)
+
+
+class ActualItem(BaseModel):
+    prediction_id: int = Field(gt=0)
+    actual: str | int | float | bool
+
+
+class ActualsRequest(BaseModel):
+    actuals: list[ActualItem] = Field(min_length=1, max_length=MAX_PREDICT_ROWS)
 
 
 def _job_view(job: dict[str, Any]) -> dict[str, Any]:
@@ -259,10 +279,12 @@ def create_app(
     settings = get_settings()
     dsn = database_url or settings.database_url
     app = FastAPI(title="AI/ML Engineering Studio", version=studio.__version__)
+    app.add_middleware(BodyLimitMiddleware, file_limit=MAX_UPLOAD_BYTES)
     store = ObjectStore(LocalBackend(storage_dir or settings.storage_dir), ObjectRegistry(dsn))
     datasets = DatasetRepo(dsn)
     experiments = ExperimentRepo(dsn)
     versions = ModelVersionRepo(dsn)
+    monitoring = MonitoringRepo(dsn)
     intents = IntentRepo(dsn)
     queue = Queue(dsn)
     auth = AuthRepo(dsn)
@@ -302,6 +324,14 @@ def create_app(
         errors = [{k: v for k, v in e.items() if k not in ("input", "ctx", "url")}
                   for e in exc.errors()]  # fmt: skip
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @app.exception_handler(ObjectNotFound)
+    def _missing_object(_, exc: ObjectNotFound):
+        log.error("stored object missing: %s", exc)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "a stored file for this resource is missing", "code": "missing"},
+        )
 
     @app.exception_handler(ConfigError)
     def _config_error(_, exc: ConfigError):
@@ -536,6 +566,13 @@ def create_app(
                 version=parent["version"] + 1,
                 append_info=result.report,
             )
+        except psycopg.errors.UniqueViolation as exc:
+            store.delete(key)
+            raise HTTPException(
+                409,
+                "this dataset was just appended to by someone else; reload and append to "
+                "the newest version",
+            ) from exc
         except Exception:
             store.delete(key)
             raise
@@ -903,7 +940,7 @@ def create_app(
     def resolve_model(ref: str, tenant: str) -> tuple[str, dict[str, Any] | None]:
         """A model reference is either a model id (what training returned) or a model name,
         which means the version in production now. Returns (model id, that version or None)."""
-        if ID_RE.match(ref):
+        if ID_RE.fullmatch(ref):
             return ref, None
         if not valid_model_name(ref):
             raise HTTPException(404, "model not found")
@@ -936,27 +973,256 @@ def create_app(
             raise HTTPException(404, "no experiment recorded for this model")
         return exp
 
+    def optional_json(prefix: str, name: str) -> dict[str, Any] | None:
+        """A hash-verified JSON file next to the model; None for a model trained before it
+        existed."""
+        try:
+            return json.loads(store.get(f"{prefix}/{name}"))
+        except ObjectNotFound:
+            return None
+
+    def log_predictions(
+        tenant: str, model_id: str, prod: dict[str, Any] | None,
+        rows: list[tuple[dict[str, Any], dict[str, Any]]],
+    ) -> list[int | None]:  # fmt: skip
+        """Record what was asked and answered, for drift checks. Sampled by configuration;
+        never lets a logging problem fail a prediction. One id per row (None = not logged)."""
+        rate = settings.prediction_log_sample_rate
+        keep = [i for i in range(len(rows)) if rate >= 1 or random.random() < rate]
+        ids: list[int | None] = [None] * len(rows)
+        if not keep:
+            return ids
+        try:
+            saved = monitoring.log(
+                tenant, model_id, prod["model_name"] if prod else None,
+                prod["version"] if prod else None, [rows[i] for i in keep],
+            )  # fmt: skip
+            for i, pid in zip(keep, saved, strict=True):
+                ids[i] = pid
+        except Exception:
+            logging.getLogger("studio.api").exception("could not log predictions")
+        return ids
+
+    def forecast_response(
+        tenant: str, model_id: str, prod: dict[str, Any] | None, prefix: str
+    ) -> dict[str, Any]:  # fmt: skip
+        fc = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib"))).forecast()
+        unc = optional_json(prefix, "uncertainty.json")
+        bands = apply_forecast_interval(unc, fc["y"].to_numpy(), fc["step"].to_numpy())
+        fc["ds"] = fc["ds"].dt.strftime("%Y-%m-%d")
+        records = fc.to_dict(orient="records")
+        if bands:
+            for r, band in zip(records, bands, strict=True):
+                r["lower"], r["upper"] = band["lower"], band["upper"]
+        ids = log_predictions(
+            tenant, model_id, prod,
+            [({"series": r["series"], "ds": r["ds"]}, {"value": r["y"]}) for r in records[:500]],
+        )  # fmt: skip
+        for r, pid in zip(records, ids, strict=False):
+            r["prediction_id"] = pid
+        return {"model_id": model_id, **named(prod), "forecast": records,
+                "uncertainty": _unc_status(unc)}  # fmt: skip
+
+    def _unc_status(unc: dict[str, Any] | None) -> dict[str, Any]:
+        if unc is None:
+            return {"status": "unavailable", "reason": "trained before uncertainty was added"}
+        keep = ("status", "method", "coverage", "reason", "test_coverage")
+        return {k: unc[k] for k in keep if k in unc}
+
     @app.post("/models/{model_id}/predict")
     def predict(model_id: str, req: PredictRequest, tenant: str = Depends(get_tenant)):
-        """Predict with a model id, or with a model name to use its production version."""
+        """Predict with a model id, or with a model name to use its production version.
+
+        Alongside each prediction: calibrated class probabilities (classification) or a 90%
+        interval (regression, forecast); with ``explain`` the columns that drove it; and
+        ``warnings`` about inputs the model was not trained for. Each row is logged so the
+        monitor can watch for drift; ``prediction_id`` lets you report the true outcome later."""
         model_id, prod = resolve_model(model_id, tenant)
         meta, prefix = trained_model(model_id, tenant)
         if meta.get("task_type") == "forecast":
-            fc = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib"))).forecast()
-            fc["ds"] = fc["ds"].dt.strftime("%Y-%m-%d")
-            return {"model_id": model_id, **named(prod), "forecast": fc.to_dict(orient="records")}
+            return forecast_response(tenant, model_id, prod, prefix)
         features = meta["numeric_features"] + meta["categorical_features"]
-        df = pd.DataFrame(req.rows)
-        if not set(features) & set(df.columns):
+        raw = pd.DataFrame(req.rows)
+        if not set(features) & set(raw.columns):
             raise HTTPException(422, f"rows must include some of: {features}")
+        provided = set(raw.columns)
         # Missing features become NaN and are imputed; extra columns are ignored.
-        df = df.reindex(columns=features)
+        raw = raw.reindex(columns=features)
+        df = raw.copy()
         for col in meta["numeric_features"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            # Infinity is not a measurement: treat it as missing (imputed) like any bad value.
+            df[col] = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
         # store.get() verifies the SHA-256 before we hand the bytes to joblib.
         pipe = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib")))
+        unc = optional_json(prefix, "uncertainty.json")
+        ref = optional_json(prefix, "reference.json")
         preds = pipe.predict(df)
-        return {"model_id": model_id, **named(prod), "predictions": preds.tolist()}
+
+        results: list[dict[str, Any]] = [{"prediction": v} for v in preds.tolist()]
+        out: dict[str, Any] = {"model_id": model_id, **named(prod), "predictions": preds.tolist()}
+        logged_pred: list[dict[str, Any]] = [{} for _ in results]
+        if meta.get("task") == "classification":
+            classes = meta["classes"]
+            proba = apply_calibration(unc, pipe.predict_proba(df))
+            for i, r in enumerate(results):
+                r["probabilities"] = {str(c): float(proba[i, j]) for j, c in enumerate(classes)}
+                logged_pred[i] = {"label": r["prediction"], "probabilities": r["probabilities"]}
+                if len(classes) == 2:
+                    logged_pred[i]["probability"] = float(proba[i, 1])
+            out["calibration"] = _unc_status(unc)
+        else:
+            bands = apply_interval(unc, preds.astype(float))
+            for i, r in enumerate(results):
+                if bands:
+                    r["interval"] = bands[i]
+                logged_pred[i] = {"value": float(preds[i])}
+            out["uncertainty"] = _unc_status(unc)
+        if ref and ref.get("columns") is not None:
+            out["warnings"] = input_warnings(ref, raw, features, provided)
+        else:
+            out["warnings"] = []
+        if req.explain:
+            exp = explain_rows(
+                pipe, df, features, classes=meta.get("classes"), predicted=preds,
+                transformed_mean=(ref or {}).get("transformed_mean"), top_k=req.top_k,
+            )  # fmt: skip
+            out["explanation"] = {k: v for k, v in exp.items() if k != "explanations"}
+            for r, e in zip(results, exp.get("explanations", []), strict=False):
+                r["explanation"] = e
+        clean = raw.astype(object).where(raw.notna(), None)
+        ids = log_predictions(
+            tenant, model_id, prod, list(zip(clean.to_dict(orient="records"), logged_pred,
+                                             strict=True)),
+        )  # fmt: skip
+        for r, pid in zip(results, ids, strict=True):
+            r["prediction_id"] = pid
+        out["results"] = results
+        return out
+
+    @app.get("/models/{model_id}/card")
+    def model_card(model_id: str, tenant: str = Depends(get_tenant)):
+        """What the model learned and how far to trust it: important columns, how it compares
+        with the simple baseline, whether more data would help, weak groups, limitations."""
+        model_id, prod = resolve_model(model_id, tenant)
+        meta, prefix = trained_model(model_id, tenant)
+        card = optional_json(prefix, "card.json")
+        if card is None:
+            raise HTTPException(404, "this model was trained before model cards existed")
+        unc = optional_json(prefix, "uncertainty.json")
+        return {
+            "model_id": model_id, **named(prod), "algorithm": meta.get("algorithm"),
+            "target": meta.get("target"), "task": meta.get("task_type"),
+            "metrics": meta.get("metrics"), "gate": meta.get("gate"),
+            "uncertainty": unc, "card": card,
+        }  # fmt: skip
+
+    # ---- live monitoring ------------------------------------------------
+    # Predictions are logged; recorded outcomes ("actuals") give the true live error; a monitor
+    # job compares live inputs with the training data and raises alerts. Alerts only inform:
+    # nothing is retrained or promoted without a person.
+
+    def monitored(ref: str, tenant: str) -> dict[str, Any]:
+        """The registered version a monitoring request is about: a name means its production
+        version; an id means that exact model."""
+        versions.sync(tenant)
+        if ID_RE.fullmatch(ref):
+            row = versions.by_model_id(tenant, ref)
+        elif valid_model_name(ref):
+            row = versions.production(tenant, ref)
+        else:
+            row = None
+        if row is None:
+            raise HTTPException(404, "model not found")
+        return row
+
+    def actual_value(meta: dict[str, Any], raw: Any) -> Any:
+        if meta.get("task_type") in ("regression", "forecast"):
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+                raise HTTPException(422, f"actual must be a finite number, got {raw!r}")
+            return float(raw)
+        match = [c for c in meta["classes"] or [] if str(c) == str(raw)]
+        if not match:
+            raise HTTPException(422, f"actual {raw!r} is not one of the classes {meta['classes']}")
+        return match[0]
+
+    @app.post("/models/{model_id}/actuals")
+    def record_actuals(model_id: str, req: ActualsRequest, tenant: str = Depends(get_tenant)):
+        """Report what really happened for predictions you got earlier (by ``prediction_id``).
+        Once enough are in, the monitor measures the live error. Sending one again replaces it."""
+        model_id, _ = resolve_model(model_id, tenant)
+        meta, _ = trained_model(model_id, tenant)
+        items = [(a.prediction_id, actual_value(meta, a.actual)) for a in req.actuals]
+        recorded, unknown = monitoring.record_actuals(tenant, model_id, items)
+        return {"model_id": model_id, "recorded": recorded, "unknown_prediction_ids": unknown}
+
+    def _run_view(run: dict[str, Any] | None) -> dict[str, Any] | None:
+        if run is None:
+            return None
+        return {
+            "run_id": run["id"], "version": run["version"], "status": run["status"],
+            "drift": run["drift"], "n_rows": run["n_rows"], "n_actuals": run["n_actuals"],
+            "ran_at": run["ran_at"], "report": run["report"],
+        }  # fmt: skip
+
+    @app.get("/models/{model_id}/monitoring")
+    def get_monitoring(model_id: str, tenant: str = Depends(get_tenant)):
+        """The latest monitor report for a model name, with how much has been logged."""
+        row = monitored(model_id, tenant)
+        name = row["model_name"]
+        live = monitoring.alerts(tenant, name, "live")
+        return {
+            "model_name": name, "model_id": row["model_id"], "version": row["version"],
+            "status": row["status"], **monitoring.counts(tenant, row["model_id"]),
+            "latest_run": _run_view(monitoring.latest_run(tenant, name)),
+            "open_alerts": sum(a["status"] == "open" for a in live),
+            "retention_days": settings.prediction_log_retention_days,
+        }  # fmt: skip
+
+    @app.post("/models/{model_id}/monitor", status_code=202)
+    def run_monitor(model_id: str, tenant: str = Depends(get_tenant)):
+        """Run the monitor now for the production version of a model name."""
+        row = monitored(model_id, tenant)
+        if row["status"] != "production":
+            raise HTTPException(409, "only the production version is monitored")
+        job_id = monitoring.enqueue_monitor(queue, tenant, row["model_name"])
+        if job_id is None:
+            raise HTTPException(409, "a monitor run for this model is already queued")
+        return {"job_id": job_id, "model_name": row["model_name"], "status": "todo"}
+
+    def _alert_view(a: dict[str, Any]) -> dict[str, Any]:
+        return {"alert_id": a["id"], **{k: v for k, v in a.items() if k != "id"}}
+
+    @app.get("/models/{model_id}/alerts")
+    def model_alerts(model_id: str, status: str = "live", tenant: str = Depends(get_tenant)):
+        """Alerts for a model name. ``status``: live (open + acknowledged, the default), open,
+        acknowledged, resolved or all."""
+        if status not in ("live", "open", "acknowledged", "resolved", "all"):
+            raise HTTPException(422, "status must be live, open, acknowledged, resolved or all")
+        row = monitored(model_id, tenant) if ID_RE.fullmatch(model_id) else None
+        name = row["model_name"] if row else model_id
+        if row is None:
+            known_name(name, tenant)
+        found = monitoring.alerts(tenant, name, None if status == "all" else status)
+        return {"model_name": name, "alerts": [_alert_view(a) for a in found]}
+
+    @app.get("/alerts")
+    def tenant_alerts(status: str = "live", tenant: str = Depends(get_tenant)):
+        """Alerts across all of this tenant's models."""
+        if status not in ("live", "open", "acknowledged", "resolved", "all"):
+            raise HTTPException(422, "status must be live, open, acknowledged, resolved or all")
+        found = monitoring.alerts(tenant, None, None if status == "all" else status)
+        return {"alerts": [_alert_view(a) for a in found]}
+
+    @app.post("/models/{name}/alerts/{alert_id}/acknowledge")
+    def acknowledge_alert(name: str, alert_id: int, p: Principal = Depends(require_admin)):
+        """Mark an open alert as seen. It stays until the condition clears."""
+        known_name(name, p.tenant_id)
+        done = monitoring.acknowledge(p.tenant_id, name, alert_id, p.user_id)
+        if done is None:
+            if monitoring.alert_exists(p.tenant_id, name, alert_id):
+                raise HTTPException(409, "this alert is not open")
+            raise HTTPException(404, "alert not found")
+        return _alert_view(done)
 
     # ---- model versions -------------------------------------------------
     # A model *name* groups the versions trained under it. Exactly one version serves
@@ -1057,8 +1323,8 @@ def create_app(
             new_x = time_extent(read_dataset_frame(store, new["object_key"]), time_col)
         decision = decide(
             old_rows=old["row_count"], new_rows=new["row_count"], old_extent=old_x,
-            new_extent=new_x, drift=None, new_rows_pct=settings.retrain_new_rows_pct,
-            new_time_pct=settings.retrain_new_time_pct,
+            new_extent=new_x, drift=monitoring.drift_flag(tenant, name),
+            new_rows_pct=settings.retrain_new_rows_pct, new_time_pct=settings.retrain_new_time_pct,
         )  # fmt: skip
         return {
             "model_name": name,

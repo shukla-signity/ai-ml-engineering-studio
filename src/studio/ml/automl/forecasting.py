@@ -17,6 +17,7 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from studio.ml import uncertainty as unc_mod
 from studio.ml.automl import metrics as M
 from studio.ml.automl import splits
 from studio.ml.automl.candidates import SEED
@@ -33,6 +34,7 @@ from studio.ml.automl.tabular import (
     _rss_mb,
 )
 from studio.ml.features.forecast import SERIES, supervised_frame
+from studio.ml.modelcard import forecast_card
 from studio.ml.train import TrainingError
 
 Progress = Callable[[int, str], None]
@@ -68,7 +70,7 @@ def _fit(algo: str, params: dict, history: pd.DataFrame, freq: str) -> ForecastM
     if algo in ("naive", "seasonal_naive"):
         return ForecastModel(algo, freq, 0, history)
     cols = feature_columns(history, freq)
-    X, y = supervised_frame(history, freq, step=1)
+    X, y = supervised_frame(history, freq, step=0)
     est = MAKERS[algo](params).fit(X[cols], y)
     return ForecastModel(algo, freq, 0, history, est, cols)
 
@@ -82,6 +84,40 @@ def _predict(model: ForecastModel, history: pd.DataFrame, freq: str, steps: int)
 def _score(actual: pd.DataFrame, fc: pd.DataFrame) -> tuple[pd.DataFrame, float]:
     j = actual.merge(fc, on=[SERIES, "ds"], suffixes=("", "_hat"))
     return j, M.wape(j["y"], j["y_hat"])
+
+
+BACKTEST_ORIGINS = 8
+MIN_BACKTEST_HISTORY = 20
+
+
+def _forecast_interval(algo, params, trainval, frame, freq, horizon, test_join, **_):
+    """Interval half-widths per forecast step from rolling-origin back-tests on the periods
+    before the test block: forecast ``horizon`` periods from an earlier cut, compare with what
+    happened. The test block is only used afterwards, to report coverage honestly."""
+    try:
+        dates = sorted(trainval["ds"].unique())
+        errors: dict[int, list[float]] = {}
+        for k in range(1, BACKTEST_ORIGINS + 1):
+            end = len(dates) - k * horizon
+            if end < MIN_BACKTEST_HISTORY:
+                break
+            hist = trainval[trainval["ds"].isin(dates[:end])]
+            actual = trainval[trainval["ds"].isin(dates[end : end + horizon])]
+            try:
+                fc = _predict(_fit(algo, params, hist, freq), hist, freq, horizon)
+            except Exception:
+                continue
+            joined = actual.merge(fc, on=[SERIES, "ds"], suffixes=("", "_hat"))
+            for step, err in zip(
+                joined["step"], (joined["y"] - joined["y_hat"]).abs(), strict=True
+            ):
+                errors.setdefault(int(step), []).append(float(err))
+        return unc_mod.fit_forecast_interval(
+            errors, horizon, bool((frame["y"] >= 0).all()),
+            test_join["y"].to_numpy(), test_join["y_hat"].to_numpy(), test_join["step"].to_numpy(),
+        )  # fmt: skip
+    except Exception as exc:
+        return unc_mod.unavailable(f"{type(exc).__name__}: {str(exc)[:120]}")
 
 
 def run_forecast(
@@ -180,6 +216,7 @@ def run_forecast(
     add("generalises", test_wape - val_wape <= tol, test_wape - val_wape, tol,
         f"Validation WAPE was {val_wape:.3f}; the untouched test periods give {test_wape:.3f}.",
         " Worse than tuning suggested.")  # fmt: skip
+    unc = _forecast_interval(winner, params, trainval, frame, freq, horizon, j)
     # The saved model forecasts forward from the true end of the data.
     final.history = frame[[SERIES, "ds", "y"]].reset_index(drop=True)
     return Outcome(
@@ -210,4 +247,12 @@ def run_forecast(
         model=final,
         classes=None,
         input_columns=[],
+        uncertainty=unc,
+        reference={
+            "status": "not_applicable",
+            "reason": "forecasts have no input columns to compare with",
+        },
+        card=forecast_card(
+            metric="wape", test=test_m, baseline=base_m, split={}, gate={"checks": checks}, unc=unc
+        ),
     )

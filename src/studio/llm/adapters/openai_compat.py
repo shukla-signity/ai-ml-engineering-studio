@@ -83,9 +83,11 @@ class OpenAICompatClient:
                 "GET",
                 f"{self.base_url}{self.models_path}",
                 what="model list",
+                list_ok=True,
                 headers=self._headers(),
             )
-        items = data.get("data", data.get("models", []))
+        # Most providers wrap the list in {"data": [...]}; some (Together) return it bare.
+        items = data if isinstance(data, list) else data.get("data", data.get("models", []))
         ids = []
         for item in items if isinstance(items, list) else []:
             raw = item.get("id") or item.get("name") if isinstance(item, dict) else None
