@@ -57,7 +57,8 @@ BASE_TENANTS = ("default", "acme", "globex")
 def clean_db(database_url: str) -> str:
     with psycopg.connect(database_url, autocommit=True) as conn:
         conn.execute(
-            "TRUNCATE jobs, job_runs, datasets, objects, api_keys, users, tenants "
+            "TRUNCATE jobs, job_runs, datasets, objects, api_keys, users, tenants, "
+            "login_failures, platform_admins, platform_llm_config, platform_audit "
             "RESTART IDENTITY CASCADE"
         )
         for tenant in BASE_TENANTS:

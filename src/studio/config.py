@@ -63,6 +63,28 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 60
     llm_max_attempts: int = 3  # per provider, for rate limits, timeouts and outages
 
+    # Sign-in (Phase 6B). The browser keeps a session cookie; API keys keep working as before.
+    # Cookies are Secure by default, so they are only sent over https: set this false for local
+    # development over plain http (.env.example does).
+    cookie_secure: bool = True
+    session_cookie_name: str = "studio_session"
+    session_cookie_path: str = "/"
+    session_idle_hours: float = 12
+    session_absolute_days: float = 7
+    invite_days: float = 7
+    # The platform owner's console is stricter: shorter sessions.
+    platform_session_idle_minutes: float = 60
+    platform_session_absolute_hours: float = 12
+    # Where the web app lives, to build invite links ("<public_url>/invite/<token>").
+    public_url: str = "http://localhost:3000"
+    # After this many failed sign-ins for one email (or from one address) in the window, further
+    # attempts are refused until the oldest failures age out.
+    login_window_minutes: float = 15
+    login_max_failures_email: int = 10
+    login_max_failures_ip: int = 50
+    # Behind a reverse proxy (Caddy), take the client address from X-Forwarded-For.
+    trust_forwarded_for: bool = False
+
     # Worker timing (seconds). Keep stale_seconds comfortably above heartbeat_interval.
     worker_heartbeat_interval: float = 5
     worker_stale_seconds: float = 30

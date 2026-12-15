@@ -7,8 +7,9 @@ brute-force it, so a slow password hash (argon2, bcrypt) would add cost and no s
 Comparison is constant-time.
 
 Roles, within one tenant: owner > admin > member. A user may only grant roles up to
-their own. There is no platform-wide role: tenants are created with the CLI
-(``python -m studio.admin``), by whoever operates the deployment.
+their own. Tenants are created with the CLI (``python -m studio.admin``) by whoever operates
+the deployment. People sign in with email and password (``studio.login``); API keys remain
+for scripts.
 """
 
 import hashlib
@@ -48,7 +49,10 @@ class Principal:
     user_id: str
     email: str
     role: str
-    key_id: str
+    key_id: str | None = None  # set when the request used an API key
+    session_id: str | None = None  # set when it used a sign-in session
+    csrf_token: str | None = None  # a session's token, which state-changing requests must echo
+    suspended: bool = False  # the platform owner has suspended this workspace
 
     def at_least(self, role: str) -> bool:
         return ROLE_RANK[self.role] >= ROLE_RANK[role]
@@ -108,11 +112,12 @@ class AuthRepo:
             row = conn.execute(
                 """
                 SELECT k.id, k.secret_sha256, k.tenant_id, k.user_id, k.last_used_at,
-                       u.email, u.role,
+                       u.email, u.role, t.suspended_at IS NOT NULL AS suspended,
                        (k.revoked_at IS NULL AND u.disabled_at IS NULL
                         AND (k.expires_at IS NULL OR k.expires_at > now())) AS usable,
                        now() AS now
                 FROM api_keys k JOIN users u ON u.id = k.user_id AND u.tenant_id = k.tenant_id
+                JOIN tenants t ON t.id = k.tenant_id
                 WHERE k.id = %s
                 """,
                 (key_id,),
@@ -125,7 +130,14 @@ class AuthRepo:
             last = row["last_used_at"]
             if last is None or row["now"] - last > LAST_USED_RESOLUTION:
                 conn.execute("UPDATE api_keys SET last_used_at = now() WHERE id = %s", (key_id,))
-        return Principal(row["tenant_id"], row["user_id"], row["email"], row["role"], key_id)
+        return Principal(
+            row["tenant_id"],
+            row["user_id"],
+            row["email"],
+            row["role"],
+            key_id,
+            suspended=row["suspended"],
+        )
 
     # ---- tenants (operator, via CLI) -----------------------------------------
 
@@ -161,6 +173,17 @@ class AuthRepo:
     def get_tenant(self, tenant_id: str) -> dict[str, Any] | None:
         with self._connect() as conn:
             return conn.execute("SELECT * FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+
+    def storage(self, tenant_id: str) -> tuple[int, int | None]:
+        """(bytes stored for this tenant, its quota or None). Every object counts."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT t.max_storage_bytes AS lim, "
+                "COALESCE((SELECT sum(size_bytes) FROM objects WHERE tenant_id = t.id), 0) AS used "
+                "FROM tenants t WHERE t.id = %s",
+                (tenant_id,),
+            ).fetchone()
+        return (int(row["used"]), row["lim"]) if row else (0, None)
 
     # ---- users ---------------------------------------------------------------
 
@@ -222,6 +245,11 @@ class AuthRepo:
             conn.execute(
                 "UPDATE api_keys SET revoked_at = now() "
                 "WHERE user_id = %s AND tenant_id = %s AND revoked_at IS NULL",
+                (user_id, actor.tenant_id),
+            )
+            conn.execute(
+                "UPDATE sessions SET revoked_at = now() WHERE kind = 'tenant_user' "
+                "AND subject_id = %s AND tenant_id = %s AND revoked_at IS NULL",
                 (user_id, actor.tenant_id),
             )
         return True
