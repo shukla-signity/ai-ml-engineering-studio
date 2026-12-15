@@ -97,6 +97,23 @@ error from the actuals, and keeps `GET /models/{ref}/alerts` up to date. Drift f
 `retrain-check`; an alert never retrains or promotes anything. Details and limits:
 `docs/decisions/0012-uncertainty-explanations-monitoring.md`.
 
+## The dashboard
+
+The Streamlit app has one page per question a business owner asks. It only talks to the API
+(never the database), so it shows exactly what the API enforces: your role, your tenant.
+
+| Page | Answers |
+|---|---|
+| Dataset analysis | Is this data good enough, and what will the platform do about the problems? |
+| Experiments | Which algorithms were tried, how did each score on unseen data, and did the winner pass the promotion checks? |
+| Model performance | How much better than a trivial guess? Did it memorise? How far to trust its probabilities or ranges? Where is it weak? Is live data drifting? |
+| Model management | Which version serves? Promote, roll back (admins), retrain check, alerts, history. |
+| Predictions | One case or a CSV, with chances or a range, what drove the answer, and a way to report what really happened. |
+
+Text that comes from your data or the AI is always shown as plain text. Members can look at
+everything but cannot promote, roll back or acknowledge alerts. Nothing is retrained or
+replaced automatically. Design notes: `docs/decisions/0013-dashboard.md`.
+
 ## How jobs work
 
 `POST /models/train` returns `202` with a `job_id`. A worker claims the job with
