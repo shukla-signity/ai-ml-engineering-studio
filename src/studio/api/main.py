@@ -905,6 +905,25 @@ def create_app(
 
     # ---- datasets -------------------------------------------------------
 
+    @app.get("/datasets")
+    def list_datasets(limit: int = 200, tenant: str = Depends(get_tenant)):
+        """Newest first. ``is_newest`` is false for a dataset that has been appended to."""
+        return {
+            "datasets": [
+                {
+                    "dataset_id": d["id"],
+                    "name": d["name"],
+                    "rows": d["row_count"],
+                    "columns": d["n_columns"],
+                    "version": d["version"],
+                    "parent_id": d["parent_id"],
+                    "is_newest": d["is_newest"],
+                    "created_at": d["created_at"].isoformat(),
+                }
+                for d in datasets.recent(tenant, limit)
+            ]
+        }
+
     @app.post("/datasets", status_code=201)
     def upload_dataset(file: UploadFile, tenant: str = Depends(get_tenant)):
         data = file.file.read(MAX_UPLOAD_BYTES + 1)

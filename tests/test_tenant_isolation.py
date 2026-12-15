@@ -164,6 +164,7 @@ OWN_SCOPE = {
     ("GET", "/keys"),
     ("POST", "/keys"),
     ("POST", "/datasets"),
+    ("GET", "/datasets"),
     ("GET", "/models"),
     ("GET", "/alerts"),
     ("GET", "/llm/providers"),
@@ -311,6 +312,8 @@ def test_listings_only_ever_show_the_callers_own_data(world):
     assert world["a"].get(f"/datasets/{mine['dataset_id']}").status_code == 404
     assert g.get("/llm/credentials").json() == [] and g.get("/llm/audit").json() == []
     assert g.get("/invites").json() == []
+    assert [d["dataset_id"] for d in g.get("/datasets").json()["datasets"]] == [mine["dataset_id"]]
+    assert world["ds"] in [d["dataset_id"] for d in world["a"].get("/datasets").json()["datasets"]]
     assert {e["action"] for e in g.get("/audit").json()} <= {"login", "invite.created"}
     assert all("acme" not in repr(e) for e in g.get("/audit").json())
     assert g.get("/llm/active").json() == {"intent": None}
