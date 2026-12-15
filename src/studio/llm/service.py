@@ -82,6 +82,7 @@ class LLMService:
                 last = exc
                 log.warning("provider %s/%s failed (%s)", target.provider, target.model, exc.code)
                 continue
+            self.manager.record_usage(tenant_id, target.source)
             if index > 0:
                 self.manager.audit(
                     tenant_id,

@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     session_idle_hours: float = 12
     session_absolute_days: float = 7
     invite_days: float = 7
+    # The platform owner's console is stricter: shorter sessions.
+    platform_session_idle_minutes: float = 60
+    platform_session_absolute_hours: float = 12
     # Where the web app lives, to build invite links ("<public_url>/invite/<token>").
     public_url: str = "http://localhost:3000"
     # After this many failed sign-ins for one email (or from one address) in the window, further

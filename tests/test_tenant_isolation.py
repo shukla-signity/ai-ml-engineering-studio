@@ -200,6 +200,8 @@ def test_every_route_is_covered(app):
         path = getattr(route, "path", "")
         if path in ("/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"):
             continue
+        if path.startswith("/platform"):  # the owner console has its own separation tests
+            continue
         routes |= {(m, shape(path)) for m in route.methods - {"HEAD", "OPTIONS"}}
     covered = (
         {(m, shape(p)) for m, p, _ in ATTACKS}

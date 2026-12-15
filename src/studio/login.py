@@ -192,9 +192,10 @@ class LoginRepo:
             row = conn.execute(
                 """
                 SELECT s.id, s.csrf_token, s.last_seen_at, u.id AS user_id, u.tenant_id,
-                       u.email, u.role, now() AS now
+                       u.email, u.role, t.suspended_at IS NOT NULL AS suspended, now() AS now
                 FROM sessions s
                 JOIN users u ON u.id = s.subject_id AND u.tenant_id = s.tenant_id
+                JOIN tenants t ON t.id = s.tenant_id
                 WHERE s.token_sha256 = %s AND s.kind = 'tenant_user' AND s.revoked_at IS NULL
                   AND s.expires_at > now() AND s.last_seen_at > now() - %s
                   AND u.disabled_at IS NULL
@@ -207,7 +208,7 @@ class LoginRepo:
                 conn.execute("UPDATE sessions SET last_seen_at = now() WHERE id = %s", (row["id"],))
         return Principal(
             row["tenant_id"], row["user_id"], row["email"], row["role"],
-            session_id=row["id"], csrf_token=row["csrf_token"],
+            session_id=row["id"], csrf_token=row["csrf_token"], suspended=row["suspended"],
         )  # fmt: skip
 
     def logout(self, p: Principal, ip: str | None = None) -> None:

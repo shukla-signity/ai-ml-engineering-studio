@@ -211,7 +211,14 @@ def app(clean_db, storage_root):
     return create_app(storage_root, clean_db)
 
 
-PUBLIC_SIGN_IN = {"/auth/login", "/auth/invites/accept", "/auth/invites/{token}"}
+PUBLIC_SIGN_IN = {
+    "/auth/login",
+    "/auth/invites/accept",
+    "/auth/invites/{token}",
+    "/platform/auth/login",
+    "/platform/auth/setup/start",
+    "/platform/auth/setup/confirm",
+}
 
 
 def test_health_and_the_sign_in_routes_are_the_only_open_endpoints(app):
@@ -270,6 +277,7 @@ def test_me_endpoint(app, auth):
         "email": "owner@acme.example.com",
         "role": "owner",
         "auth": "api_key",
+        "suspended": False,
     }
 
 

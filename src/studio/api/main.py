@@ -73,6 +73,7 @@ from studio.ml.taskspec import TaskSpec, validate_task_spec
 from studio.ml.train import Task
 from studio.ml.uncertainty import apply_calibration, apply_forecast_interval, apply_interval
 from studio.monitoring import MonitoringRepo
+from studio.platform import Conflict, PlatformPrincipal, PlatformRepo
 from studio.storage.base import IntegrityError, ObjectNotFound
 from studio.storage.keys import InvalidIdError, check_id, new_id, tenant_key, tenant_of
 from studio.storage.local import LocalBackend
@@ -113,6 +114,56 @@ class AcceptInviteRequest(BaseModel):
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(max_length=1000)
     new_password: str = Field(max_length=1000)
+
+
+class PlatformLoginRequest(BaseModel):
+    email: str = Field(max_length=254)
+    password: str = Field(max_length=1000)
+    code: str = Field(max_length=20)  # authenticator code, or a recovery code
+
+
+class SetupStartRequest(BaseModel):
+    token: str = Field(max_length=100)
+    password: str = Field(max_length=1000)
+
+
+class SetupConfirmRequest(BaseModel):
+    token: str = Field(max_length=100)
+    code: str = Field(max_length=20)
+
+
+class NewCompanyRequest(BaseModel):
+    id: str = Field(max_length=63)
+    name: str = Field(default="", max_length=200)
+    owner_email: str = Field(max_length=254)
+    max_concurrent_jobs: int | None = Field(default=None, ge=1, le=1000)
+    max_queued_jobs: int | None = Field(default=None, ge=1, le=100000)
+    max_storage_bytes: int | None = Field(default=None, ge=1, le=10**15)
+
+
+class PatchCompanyRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    max_concurrent_jobs: int | None = Field(default=None, ge=1, le=1000)
+    max_queued_jobs: int | None = Field(default=None, ge=1, le=100000)
+    max_storage_bytes: int | None = Field(default=None, ge=1, le=10**15)
+
+
+class CompanyAIRequest(BaseModel):
+    platform_key_allowed: bool
+
+
+class OwnerInviteRequest(BaseModel):
+    email: str = Field(max_length=254)
+
+
+class PlatformProviderRequest(BaseModel):
+    provider: str = Field(max_length=40)
+    model: str = Field(min_length=1, max_length=200)
+    api_key: SecretStr | None = Field(default=None, max_length=600)
+
+
+class EnabledRequest(BaseModel):
+    enabled: bool
 
 
 class NewKeyRequest(BaseModel):
@@ -308,6 +359,7 @@ def create_app(
     auth = AuthRepo(dsn)
     logins = LoginRepo(dsn, settings)
     llm = LLMConfigManager(dsn, settings, llm_transport)
+    platform = PlatformRepo(dsn, settings, llm, logins)
 
     def current_principal(
         request: Request, authorization: str | None = Header(default=None)
@@ -332,6 +384,8 @@ def create_app(
             raise HTTPException(
                 401, "missing or invalid credentials", headers={"WWW-Authenticate": "Bearer"}
             )
+        if principal.suspended and request.url.path not in ("/me", "/auth/logout"):
+            raise HTTPException(403, "this workspace is suspended; contact the platform owner")
         return principal
 
     def client_ip(request: Request) -> str:
@@ -361,6 +415,17 @@ def create_app(
             "csrf_token": p.csrf_token,
         }
 
+    def enforce_quota(tenant: str, incoming: int) -> None:
+        """Only uploads and appends are refused: a worker's own writes never are, so a job
+        never fails halfway because the workspace filled up."""
+        used, limit = auth.storage(tenant)
+        if limit is not None and used + incoming > limit:
+            raise HTTPException(
+                413,
+                f"this workspace's storage quota is full ({used / 1e6:.1f} of "
+                f"{limit / 1e6:.1f} MB used). Remove data or ask the platform owner for more.",
+            )
+
     def get_tenant(principal: Principal = Depends(current_principal)) -> str:
         return principal.tenant_id
 
@@ -368,6 +433,10 @@ def create_app(
         if not principal.at_least("admin"):
             raise HTTPException(403, "this needs the admin or owner role")
         return principal
+
+    @app.exception_handler(Conflict)
+    def _conflict(_, exc: Conflict):
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     @app.exception_handler(AuthError)
     def _auth_error(_, exc: AuthError):
@@ -511,7 +580,13 @@ def create_app(
 
     @app.get("/me")
     def me(p: Principal = Depends(current_principal)):
-        view = {"tenant": p.tenant_id, "user_id": p.user_id, "email": p.email, "role": p.role}
+        view = {
+            "tenant": p.tenant_id,
+            "user_id": p.user_id,
+            "email": p.email,
+            "role": p.role,
+            "suspended": p.suspended,
+        }
         # A signed-in browser needs the token to send with its changes; a key holder has none.
         return (
             {**view, "auth": "session", "csrf_token": p.csrf_token}
@@ -627,6 +702,207 @@ def create_app(
             raise HTTPException(404, "key not found")
         return {"key_id": key_id, "revoked": True}
 
+    # ---- platform owner console ----------------------------------------------
+    # Separate from everything above: these routes accept only a platform session cookie (never
+    # an API key or a company user's session), and the company routes reject platform sessions.
+    # They return settings and counts, never a company's data.
+
+    def platform_principal(request: Request) -> PlatformPrincipal:
+        p = None
+        if not request.headers.get("authorization"):
+            p = platform.authenticate_session(request.cookies.get(settings.session_cookie_name, ""))
+            if p and request.method not in ("GET", "HEAD", "OPTIONS"):
+                sent = request.headers.get("x-csrf-token", "")
+                if not sent or not constant_time_equals(sent, p.csrf_token):
+                    raise HTTPException(403, "missing or invalid CSRF token")
+        if p is None:
+            raise HTTPException(401, "missing or invalid credentials")
+        return p
+
+    def found(fn, *args):
+        try:
+            return fn(*args)
+        except LookupError:
+            raise HTTPException(404, "company not found") from None
+
+    def platform_session_view(p: PlatformPrincipal) -> dict[str, Any]:
+        return {"admin_id": p.admin_id, "email": p.email, "csrf_token": p.csrf_token}
+
+    @app.post("/platform/auth/setup/start")
+    def platform_setup_start(req: SetupStartRequest):
+        return platform.setup_start(req.token, req.password)
+
+    @app.post("/platform/auth/setup/confirm")
+    def platform_setup_confirm(req: SetupConfirmRequest, request: Request, response: Response):
+        session, codes = platform.setup_confirm(
+            req.token, req.code, client_ip(request), request.headers.get("user-agent")
+        )
+        set_session_cookie(response, session)
+        return {
+            **platform_session_view(session.principal),
+            "recovery_codes": codes,
+            "note": "Each recovery code works once. Store them somewhere safe: they are not "
+            "shown again.",
+        }
+
+    @app.post("/platform/auth/login")
+    def platform_login(req: PlatformLoginRequest, request: Request, response: Response):
+        try:
+            session = platform.login(
+                req.email, req.password, req.code, client_ip(request),
+                request.headers.get("user-agent"),
+            )  # fmt: skip
+        except LoginFailed:
+            raise HTTPException(401, "wrong email, password or code") from None
+        except TooManyAttempts as exc:
+            raise HTTPException(
+                429, str(exc), headers={"Retry-After": str(exc.retry_after_s)}
+            ) from None
+        set_session_cookie(response, session)
+        return platform_session_view(session.principal)
+
+    @app.post("/platform/auth/logout")
+    def platform_logout(
+        request: Request, response: Response, p: PlatformPrincipal = Depends(platform_principal)
+    ):
+        platform.logout(p, client_ip(request))
+        response.delete_cookie(settings.session_cookie_name, path=settings.session_cookie_path)
+        return {"signed_out": True}
+
+    @app.get("/platform/me")
+    def platform_me(p: PlatformPrincipal = Depends(platform_principal)):
+        return platform_session_view(p)
+
+    @app.get("/platform/companies")
+    def platform_companies(_: PlatformPrincipal = Depends(platform_principal)):
+        return {"companies": platform.companies()}
+
+    @app.post("/platform/companies", status_code=201)
+    def platform_add_company(
+        req: NewCompanyRequest, request: Request, p: PlatformPrincipal = Depends(platform_principal)
+    ):
+        company, token = platform.create_company(
+            p.email,
+            req.id,
+            req.name or req.id,
+            req.owner_email,
+            {
+                "max_concurrent_jobs": req.max_concurrent_jobs
+                or settings.tenant_max_concurrent_jobs,
+                "max_queued_jobs": req.max_queued_jobs or settings.tenant_max_queued_jobs,
+                "max_storage_bytes": req.max_storage_bytes,
+            },
+            client_ip(request),
+        )
+        # The only time this link is ever shown.
+        return {"company": company, "invite_link": logins.link(token)}
+
+    @app.get("/platform/companies/{tenant_id}/usage")
+    def platform_company_usage(tenant_id: str, _: PlatformPrincipal = Depends(platform_principal)):
+        usage = platform.usage(tenant_id)
+        if usage is None:
+            raise HTTPException(404, "company not found")
+        return usage
+
+    @app.patch("/platform/companies/{tenant_id}")
+    def platform_patch_company(
+        tenant_id: str,
+        req: PatchCompanyRequest,
+        request: Request,
+        p: PlatformPrincipal = Depends(platform_principal),
+    ):
+        changes = req.model_dump(exclude_unset=True)
+        if changes.get("name", "x") is None:
+            changes.pop("name")
+        return found(platform.update_company, p.email, tenant_id, changes, client_ip(request))
+
+    @app.post("/platform/companies/{tenant_id}/suspend")
+    def platform_suspend(
+        tenant_id: str, request: Request, p: PlatformPrincipal = Depends(platform_principal)
+    ):
+        return found(platform.suspend, p.email, tenant_id, client_ip(request))
+
+    @app.post("/platform/companies/{tenant_id}/reactivate")
+    def platform_reactivate(
+        tenant_id: str, request: Request, p: PlatformPrincipal = Depends(platform_principal)
+    ):
+        return found(platform.reactivate, p.email, tenant_id, client_ip(request))
+
+    @app.post("/platform/companies/{tenant_id}/owner-invite", status_code=201)
+    def platform_owner_invite(
+        tenant_id: str,
+        req: OwnerInviteRequest,
+        request: Request,
+        p: PlatformPrincipal = Depends(platform_principal),
+    ):
+        _, token = found(platform.owner_invite, p.email, tenant_id, req.email, client_ip(request))
+        return {"invite_link": logins.link(token)}
+
+    @app.patch("/platform/companies/{tenant_id}/ai")
+    def platform_company_ai(
+        tenant_id: str,
+        req: CompanyAIRequest,
+        request: Request,
+        p: PlatformPrincipal = Depends(platform_principal),
+    ):
+        return found(
+            platform.set_platform_ai_allowed,
+            p.email,
+            tenant_id,
+            req.platform_key_allowed,
+            client_ip(request),
+        )
+
+    @app.get("/platform/ai-provider")
+    def platform_ai_provider(_: PlatformPrincipal = Depends(platform_principal)):
+        return {**llm.platform_view(), "providers": llm_providers(None)["providers"]}
+
+    @app.put("/platform/ai-provider")
+    def platform_set_ai_provider(
+        req: PlatformProviderRequest,
+        request: Request,
+        p: PlatformPrincipal = Depends(platform_principal),
+    ):
+        view = llm.set_platform_config(
+            p.email,
+            req.provider,
+            req.model,
+            req.api_key.get_secret_value() if req.api_key else None,
+        )
+        with platform._connect() as conn:
+            platform.audit(
+                conn, p.email, "ai_provider.saved", None,
+                {"provider": req.provider, "model": req.model}, client_ip(request),
+            )  # fmt: skip
+        return view
+
+    @app.post("/platform/ai-provider/test")
+    def platform_test_ai_provider(
+        request: Request, p: PlatformPrincipal = Depends(platform_principal)
+    ):
+        result = llm.test_platform_config()
+        with platform._connect() as conn:
+            platform.audit(
+                conn, p.email, "ai_provider.tested", None, {"ok": result.ok}, client_ip(request)
+            )
+        return result.view()
+
+    @app.post("/platform/ai-provider/enabled")
+    def platform_enable_ai_provider(
+        req: EnabledRequest, request: Request, p: PlatformPrincipal = Depends(platform_principal)
+    ):
+        view = llm.set_platform_enabled(req.enabled)
+        with platform._connect() as conn:
+            platform.audit(
+                conn, p.email, "ai_provider.enabled" if req.enabled else "ai_provider.disabled",
+                None, {}, client_ip(request),
+            )  # fmt: skip
+        return view
+
+    @app.get("/platform/audit")
+    def platform_audit(limit: int = 200, _: PlatformPrincipal = Depends(platform_principal)):
+        return {"entries": platform.audit_log(limit)}
+
     # ---- datasets -------------------------------------------------------
 
     @app.post("/datasets", status_code=201)
@@ -639,6 +915,7 @@ def create_app(
         except DatasetError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+        enforce_quota(tenant, len(ingested.parquet))
         dataset_id = new_id()
         key = tenant_key(tenant, "datasets", dataset_id, "data.parquet")
         store.put(key, ingested.parquet)
@@ -694,6 +971,7 @@ def create_app(
         profile = profile_frame(result.frame, warnings)
         buf = io.BytesIO()
         result.frame.write_parquet(buf, compression="zstd")
+        enforce_quota(tenant, len(buf.getvalue()))
         child_id = new_id()
         key = tenant_key(tenant, "datasets", child_id, "data.parquet")
         store.put(key, buf.getvalue())
