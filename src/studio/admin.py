@@ -3,7 +3,8 @@ platform-wide admin role for an attacker to steal.
 
     python -m studio.admin create-tenant acme --email owner@acme.com [--name "Acme Ltd"]
     python -m studio.admin set-limits acme --max-concurrent 4 --max-queued 100
-    python -m studio.admin new-secrets-key        # a master key for STUDIO_SECRETS_KEY
+    python -m studio.admin new-secrets-key        # print a master key for STUDIO_SECRETS_KEY
+    python -m studio.admin setup-secrets          # create that key in .env if there is none
     python -m studio.admin reencrypt-secrets      # after rotating that key (see ADR 0009)
 
 The owner's API key is printed once. It is not recoverable: if it is lost, the owner
@@ -11,7 +12,11 @@ The owner's API key is printed once. It is not recoverable: if it is lost, the o
 """
 
 import argparse
+import os
+import re
 import sys
+import tempfile
+from pathlib import Path
 
 import psycopg
 
@@ -20,6 +25,43 @@ from studio.auth import AuthError, AuthRepo
 from studio.config import get_settings
 from studio.llm.config import LLMConfigManager, SecretsNotConfigured
 from studio.llm.crypto import SecretsError, generate_master_key
+
+_KEY_LINE = re.compile(r"^\s*STUDIO_SECRETS_KEY\s*=\s*(.*?)\s*$")
+
+
+def setup_secrets(env_path: Path) -> str:
+    """Make sure ``env_path`` holds a master key. Returns ``"set_in_environment"`` (it is already
+    set in the process environment), ``"exists"`` (already in the file), ``"filled"`` (an empty
+    ``STUDIO_SECRETS_KEY=`` line was filled in) or ``"created"`` (a line was added). A key that
+    is already there is never replaced: that would make every stored provider key unreadable.
+    The key itself is never returned or printed."""
+    if os.environ.get("STUDIO_SECRETS_KEY", "").strip():
+        return "set_in_environment"
+    lines = env_path.read_text().splitlines(keepends=True) if env_path.exists() else []
+    found = [(i, _KEY_LINE.match(line)) for i, line in enumerate(lines)]
+    found = [(i, m) for i, m in found if m]
+    if any(m.group(1).strip("\"'") for _, m in found):
+        return "exists"
+    new_line = f"STUDIO_SECRETS_KEY={generate_master_key()}\n"
+    if found:
+        lines[found[0][0]] = new_line
+        outcome = "filled"
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(new_line)
+        outcome = "created"
+    mode = env_path.stat().st_mode & 0o777 if env_path.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=env_path.parent or ".", prefix=".env.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("".join(lines))
+        os.chmod(tmp, mode)
+        os.replace(tmp, env_path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    return outcome
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -39,6 +81,10 @@ def main(argv: list[str] | None = None) -> int:
     lim.add_argument("--max-queued", type=int)
 
     sub.add_parser("new-secrets-key", help="print a new master key for encrypting AI provider keys")
+    ss = sub.add_parser(
+        "setup-secrets", help="create the master key for AI provider keys in .env if missing"
+    )
+    ss.add_argument("--env-file", default=".env", help="the file to write (default: .env)")
     sub.add_parser(
         "reencrypt-secrets", help="re-encrypt stored AI provider keys with the current master key"
     )
@@ -46,6 +92,21 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.cmd == "new-secrets-key":
         print(generate_master_key())
+        return 0
+    if args.cmd == "setup-secrets":
+        outcome = setup_secrets(Path(args.env_file))
+        print(
+            {
+                "created": f"created a new encryption key in {args.env_file}.",
+                "filled": f"created a new encryption key in {args.env_file}.",
+                "exists": f"{args.env_file} already has an encryption key; left unchanged.",
+                "set_in_environment": "STUDIO_SECRETS_KEY is already set in the environment; "
+                "left unchanged.",
+            }[outcome]
+        )
+        if outcome in ("created", "filled"):
+            print("Restart the API so it picks the key up, then open Settings: AI provider.")
+            print("Keep a backup of the key: without it, saved provider keys cannot be read.")
         return 0
     settings = get_settings()
     db.upgrade(settings.database_url)

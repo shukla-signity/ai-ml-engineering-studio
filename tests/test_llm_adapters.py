@@ -186,11 +186,32 @@ def test_anthropic_model_list_follows_pages():
 # ---- registry ---------------------------------------------------------------------------
 
 
-def test_registry_has_the_five_requested_providers_and_no_model_names():
-    assert set(PROVIDERS) == {"anthropic", "gemini", "grok", "openrouter", "ollama"}
+def test_registry_has_the_built_in_providers_and_no_model_names():
+    assert set(PROVIDERS) == {
+        "anthropic", "openai", "gemini", "grok", "mistral", "groq", "deepseek", "together",
+        "openrouter", "ollama",
+    }  # fmt: skip
     assert not PROVIDERS["ollama"].needs_key
     assert all(p.base_url.startswith(("https://", "http://localhost")) for p in PROVIDERS.values())
     assert not any(hasattr(p, "models") for p in PROVIDERS.values())  # discovered, not listed
+
+
+def test_every_provider_speaks_a_known_protocol_over_a_fixed_https_url():
+    # A tenant can never supply a URL, so only these fixed addresses are ever called.
+    for p in PROVIDERS.values():
+        assert p.adapter in ("anthropic", "openai_compat")
+        assert p.base_url.startswith("https://") or p.id == "ollama"
+        assert p.needs_key or p.id == "ollama"
+    for name in ("openai", "mistral", "groq", "deepseek", "together"):
+        assert isinstance(build_client(PROVIDERS[name], KEY), OpenAICompatClient)
+
+
+def test_a_provider_that_returns_its_model_list_bare_is_understood():
+    bare = httpx.Response(200, json=[{"id": "m-b"}, {"id": "m-a"}])  # Together answers like this
+    assert openai(Router().script("llm.example", bare)).list_models(5) == ["m-a", "m-b"]
+    odd = httpx.Response(200, json="nope")
+    with pytest.raises(base.InvalidResponse):
+        openai(Router().script("llm.example", odd)).list_models(5)
 
 
 def test_build_client_picks_the_adapter_and_ollama_url_is_operator_controlled():

@@ -35,6 +35,14 @@ database dump must not be enough to use them.
 Afterwards the old key can be dropped. Replacing a provider key (as opposed to the master key) is
 `PUT /llm/credentials/{id}`.
 
+## Providers and setup (added later)
+The registry also lists OpenAI, Mistral, Groq, DeepSeek and Together AI. They speak the
+OpenAI-compatible protocol, so each is one registry entry with a fixed https URL: a tenant still
+never supplies a URL (that would let anyone point the server at internal addresses). Anything
+else is normally reachable through OpenRouter. `python -m studio.admin setup-secrets` creates the
+master key in `.env` when there is none and never replaces an existing one, since replacing it
+would make every stored provider key unreadable.
+
 ## Known limits
 - One master key in an environment variable. That is acceptable here and documented; production
   should fetch it from a KMS or vault, which is out of scope.

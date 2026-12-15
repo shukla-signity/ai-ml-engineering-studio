@@ -51,10 +51,12 @@ nearly empty, leaking the target) are listed in `excluded_columns`. Details:
 
 ## AI provider (optional)
 
-Admins can connect an AI provider (Anthropic Claude, Google Gemini, xAI Grok, OpenRouter or a
-local Ollama) in the UI under *Settings: AI provider*, or through `/llm/...`. Each workspace
-brings its own key; keys are encrypted at rest with `STUDIO_SECRETS_KEY` (create one with
-`python -m studio.admin new-secrets-key` and put it in `.env`) and are never shown again, only
+Admins can connect an AI provider (Anthropic Claude, OpenAI, Google Gemini, xAI Grok, Mistral,
+Groq, DeepSeek, Together AI, OpenRouter or a local Ollama) in the UI under *Settings: AI
+provider*, or through `/llm/...`. Anything else is usually reachable through OpenRouter. Each
+workspace brings its own key; keys are encrypted at rest with `STUDIO_SECRETS_KEY`. The first
+time, run `python -m studio.admin setup-secrets` (it writes the key into `.env` and never
+replaces an existing one), restart the API, and open Settings. Keys are never shown again, only
 their last four characters. The provider will only ever see column names and summary statistics,
 never rows, and only proposes; AutoML still picks the model and you confirm. Details:
 `docs/decisions/0008-llm-provider-layer.md`, `0009-credential-encryption.md`.

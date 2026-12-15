@@ -86,6 +86,7 @@ def test_a_member_sees_the_active_provider_but_no_controls():
 def test_without_an_encryption_key_the_page_explains_and_offers_no_form():
     at = run(FakeApi(ready=False))
     assert "STUDIO_SECRETS_KEY" in text_of(at) and not at.text_input
+    assert "python -m studio.admin setup-secrets" in text_of(at)  # says exactly how to fix it
 
 
 def test_an_admin_with_nothing_configured_sees_how_to_start():
