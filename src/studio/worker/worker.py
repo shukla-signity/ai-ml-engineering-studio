@@ -181,20 +181,27 @@ class Worker:
         'exited', 'cancelled' or 'lost' (lease taken away)."""
         next_beat = 0.0
         terminated_at: float | None = None
-        while proc.poll() is None:
-            now = time.monotonic()
-            if now >= next_beat:
-                next_beat = now + self.heartbeat_interval
-                flag = self.queue.heartbeat(job_id, attempt, self.worker_id)
-                if flag is None:
-                    self._kill(proc)
-                    return "lost"
-                if flag and terminated_at is None:
-                    proc.terminate()
-                    terminated_at = now
-            if terminated_at is not None and now - terminated_at > self.cancel_grace:
-                proc.kill()
-            time.sleep(0.1)
+        try:
+            while proc.poll() is None:
+                now = time.monotonic()
+                if now >= next_beat:
+                    next_beat = now + self.heartbeat_interval
+                    flag = self.queue.heartbeat(job_id, attempt, self.worker_id)
+                    if flag is None:
+                        self._kill(proc)
+                        return "lost"
+                    if flag and terminated_at is None:
+                        proc.terminate()
+                        terminated_at = now
+                if terminated_at is not None and now - terminated_at > self.cancel_grace:
+                    proc.kill()
+                time.sleep(0.1)
+        except BaseException:
+            # A failed heartbeat (the database dropped, say) must not leave the child running:
+            # the sweeper would requeue the job and the work would run twice, side by side.
+            if proc.poll() is None:
+                self._kill(proc)
+            raise
         return "cancelled" if terminated_at is not None else "exited"
 
     @staticmethod

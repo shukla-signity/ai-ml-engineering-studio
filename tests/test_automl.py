@@ -302,9 +302,28 @@ def test_entity_column_groups_the_split():
     assert o.split["grouped"] and "cust" not in o.input_columns
 
 
+def test_grouped_data_trains_every_candidate_including_the_baseline():
+    X, y = make_xy(400)
+    df = X.assign(spend=y, cust=np.repeat(np.arange(100), 4))
+    o = run_experiment(df, TaskSpec(task="regression", target="spend", entity_column="cust"))
+    failed = [(r.id, r.note) for r in o.candidates if r.status == "failed"]
+    assert not failed
+
+
 def test_forecast_spec_resamples_then_forecasts():
     f = series_frame()
     df = pd.DataFrame({"date": f["ds"], "sales": f["y"]})
     o = run_experiment(df, TaskSpec(task="forecast", target="sales", time_column="date",
                                     horizon=7, freq="D"))  # fmt: skip
     assert o.task == "forecast" and o.split["horizon"] == 7
+
+
+def test_one_standard_error_rule_uses_the_real_number_of_folds():
+    a = tab.CandidateResult("linear", "Linear", "done", "")
+    b = tab.CandidateResult("random_forest", "Random forest", "done", "")
+    a.adjusted, a.cv_score, a.cv_std = 0.80, 0.80, 0.2
+    b.adjusted, b.cv_score, b.cv_std = 0.90, 0.90, 0.2  # 0.10 ahead
+    # five folds: se = 0.089, the lead is bigger, so the better model wins;
+    # two folds: se = 0.141, the lead is within noise, so the simpler model is chosen
+    assert tab._choose([a, b], "roc_auc", 5)[0].id == "random_forest"
+    assert tab._choose([a, b], "roc_auc", 2)[0].id == "linear"

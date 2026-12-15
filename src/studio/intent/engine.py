@@ -12,6 +12,7 @@ An invented column, an unknown recipe or a wrong kind of column is never repaire
 a question. The LLM only ever proposes; nothing here chooses an algorithm or a model.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -189,10 +190,21 @@ def question_for(issue: SpecIssue, task: str | None, kinds: dict[str, str]) -> C
     )
 
 
-def _answer_text(turns: list[dict[str, Any]]) -> str:
+def _answer_to(turns: list[dict[str, Any]], question_id: str) -> str:
+    """What the person said in answer to one question (all rounds), lower-cased."""
     return " ".join(
-        a["answer"].lower() for t in turns if t["type"] == "answers" for a in t["answers"]
+        a["answer"].lower()
+        for t in turns
+        if t["type"] == "answers"
+        for a in t["answers"]
+        if a.get("question_id") == question_id
     )
+
+
+def _said(value: Any, text: str) -> bool:
+    """True when ``value`` appears in ``text`` as a whole token, so 7 is not found in 70."""
+    pattern = rf"(?<![\w.]){re.escape(str(value).lower())}(?!\w|\.\d)"
+    return re.search(pattern, text) is not None
 
 
 def _definition_question(spec: TaskSpec, turns: list[dict[str, Any]]) -> Clarification | None:
@@ -205,8 +217,8 @@ def _definition_question(spec: TaskSpec, turns: list[dict[str, Any]]) -> Clarifi
     guess = {k: ref.params.get(k) for k in recipe.definition_params}
     # Confirmed means: the person answered, and every defining value now proposed is one they
     # actually said. If the model drifts from the answer, the person is asked again.
-    said = _answer_text(turns)
-    if qid in answered_ids(turns) and all(str(v).lower() in said for v in guess.values()):
+    said = _answer_to(turns, qid)
+    if qid in answered_ids(turns) and all(_said(v, said) for v in guess.values()):
         return None
     options = []
     if ref.id == "inactivity_churn":

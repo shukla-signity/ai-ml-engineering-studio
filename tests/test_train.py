@@ -68,3 +68,16 @@ def test_entirely_empty_feature_column_is_dropped():
     assert "empty" not in info["numeric_features"] + info["categorical_features"]
     assert "empty_text" not in info["numeric_features"] + info["categorical_features"]
     assert info["metrics"]["r2"] > 0.8
+
+
+def test_stored_json_never_contains_nan_or_infinity():
+    import json
+
+    import numpy as np
+
+    from studio.worker.tasks import dumps_json
+
+    raw = dumps_json({"wape": float("inf"), "r2": float("nan"), "v": np.float64("nan"),
+                      "arr": np.array([1.0, np.inf]), "ok": 1.5})  # fmt: skip
+    assert b"NaN" not in raw and b"Infinity" not in raw
+    assert json.loads(raw) == {"wape": None, "r2": None, "v": None, "arr": [1.0, None], "ok": 1.5}

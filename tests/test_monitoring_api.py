@@ -344,7 +344,8 @@ def test_a_forecast_has_per_step_bands_and_its_points_can_get_actuals(
     assert len(pts) == 7
     assert all(p["lower"] <= p["y"] <= p["upper"] and p["prediction_id"] for p in pts)
     widths = [p["upper"] - p["lower"] for p in pts]
-    assert widths == sorted(widths)  # never narrower further out
+    # never narrower further out (equal widths differ in the last digits: upper - lower)
+    assert all(b >= a - 1e-9 for a, b in zip(widths, widths[1:], strict=False))
     got = client.post(
         f"/models/{mid}/actuals",
         json={"actuals": [{"prediction_id": pts[0]["prediction_id"], "actual": 51.0}]},

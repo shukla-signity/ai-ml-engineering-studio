@@ -369,3 +369,29 @@ def test_platform_default_is_off_unless_the_operator_enables_it(clean_db, acme, 
     cred = mgr.create_credential(acme.owner, "anthropic", KEY)["credential_id"]
     mgr.activate(acme.owner, "intent", cred, "claude-x")
     assert mgr.resolve("acme", "intent")[0].source == "tenant"
+
+
+def test_reencrypt_does_not_overwrite_a_key_rotated_in_the_meantime(clean_db, acme, router):
+    old, new = generate_master_key(), generate_master_key()
+    before = LLMConfigManager(clean_db, Settings(secrets_key=SecretStr(old)), router.transport)
+    cred = before.create_credential(acme.owner, "anthropic", KEY)["credential_id"]
+    after = LLMConfigManager(
+        clean_db,
+        Settings(
+            secrets_key=SecretStr(new),
+            secrets_key_version=2,
+            secrets_old_keys=SecretStr(f"1:{old}"),
+        ),
+        router.transport,
+    )
+    real = after._decrypt
+
+    def decrypt_then_rotate(row):  # an admin saves a new key just after we read the old one
+        plain = real(row)
+        after.rotate_credential(acme.owner, cred, "sk-ant-api03-NEWKEYNEWKEYNEWKEY1234567890")
+        return plain
+
+    after._decrypt = decrypt_then_rotate
+    assert after.reencrypt_all() == 0  # the newer key was kept
+    after._decrypt = real
+    assert real(after._row("acme", cred)) == "sk-ant-api03-NEWKEYNEWKEYNEWKEY1234567890"

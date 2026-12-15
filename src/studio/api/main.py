@@ -24,7 +24,9 @@ from pathlib import Path
 from typing import Any
 
 import joblib
+import numpy as np
 import pandas as pd
+import psycopg
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -32,6 +34,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 import studio
+from studio.api.limits import BodyLimitMiddleware
 from studio.append import AppendRejected, combine
 from studio.auth import AuthError, AuthRepo, Forbidden, Principal, Role
 from studio.config import get_settings
@@ -276,6 +279,7 @@ def create_app(
     settings = get_settings()
     dsn = database_url or settings.database_url
     app = FastAPI(title="AI/ML Engineering Studio", version=studio.__version__)
+    app.add_middleware(BodyLimitMiddleware, file_limit=MAX_UPLOAD_BYTES)
     store = ObjectStore(LocalBackend(storage_dir or settings.storage_dir), ObjectRegistry(dsn))
     datasets = DatasetRepo(dsn)
     experiments = ExperimentRepo(dsn)
@@ -320,6 +324,14 @@ def create_app(
         errors = [{k: v for k, v in e.items() if k not in ("input", "ctx", "url")}
                   for e in exc.errors()]  # fmt: skip
         return JSONResponse(status_code=422, content={"detail": jsonable_encoder(errors)})
+
+    @app.exception_handler(ObjectNotFound)
+    def _missing_object(_, exc: ObjectNotFound):
+        log.error("stored object missing: %s", exc)
+        return JSONResponse(
+            status_code=409,
+            content={"detail": "a stored file for this resource is missing", "code": "missing"},
+        )
 
     @app.exception_handler(ConfigError)
     def _config_error(_, exc: ConfigError):
@@ -554,6 +566,13 @@ def create_app(
                 version=parent["version"] + 1,
                 append_info=result.report,
             )
+        except psycopg.errors.UniqueViolation as exc:
+            store.delete(key)
+            raise HTTPException(
+                409,
+                "this dataset was just appended to by someone else; reload and append to "
+                "the newest version",
+            ) from exc
         except Exception:
             store.delete(key)
             raise
@@ -921,7 +940,7 @@ def create_app(
     def resolve_model(ref: str, tenant: str) -> tuple[str, dict[str, Any] | None]:
         """A model reference is either a model id (what training returned) or a model name,
         which means the version in production now. Returns (model id, that version or None)."""
-        if ID_RE.match(ref):
+        if ID_RE.fullmatch(ref):
             return ref, None
         if not valid_model_name(ref):
             raise HTTPException(404, "model not found")
@@ -1031,7 +1050,8 @@ def create_app(
         raw = raw.reindex(columns=features)
         df = raw.copy()
         for col in meta["numeric_features"]:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
+            # Infinity is not a measurement: treat it as missing (imputed) like any bad value.
+            df[col] = pd.to_numeric(df[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
         # store.get() verifies the SHA-256 before we hand the bytes to joblib.
         pipe = joblib.load(io.BytesIO(store.get(f"{prefix}/model.joblib")))
         unc = optional_json(prefix, "uncertainty.json")
@@ -1105,7 +1125,7 @@ def create_app(
         """The registered version a monitoring request is about: a name means its production
         version; an id means that exact model."""
         versions.sync(tenant)
-        if ID_RE.match(ref):
+        if ID_RE.fullmatch(ref):
             row = versions.by_model_id(tenant, ref)
         elif valid_model_name(ref):
             row = versions.production(tenant, ref)
@@ -1178,7 +1198,7 @@ def create_app(
         acknowledged, resolved or all."""
         if status not in ("live", "open", "acknowledged", "resolved", "all"):
             raise HTTPException(422, "status must be live, open, acknowledged, resolved or all")
-        row = monitored(model_id, tenant) if ID_RE.match(model_id) else None
+        row = monitored(model_id, tenant) if ID_RE.fullmatch(model_id) else None
         name = row["model_name"] if row else model_id
         if row is None:
             known_name(name, tenant)
