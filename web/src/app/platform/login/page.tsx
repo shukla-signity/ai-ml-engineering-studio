@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { AuthCard } from "@/components/Shell";
 import { Button, Field, Input, Notice } from "@/components/ui";
-import { api, ApiError, PlatformMe, setCsrf } from "@/lib/api";
+import { api, ApiError, PlatformMe, setCsrf, Body } from "@/lib/api";
 
 export default function PlatformLogin() {
   const router = useRouter();
@@ -20,7 +20,7 @@ export default function PlatformLogin() {
     setBusy(true);
     setError(null);
     try {
-      const me = await api<PlatformMe>("/platform/auth/login", { json: f });
+      const me = await api<PlatformMe>("/platform/auth/login", { json: f satisfies Body<"PlatformLoginRequest"> });
       setCsrf(me.csrf_token);
       qc.clear();
       router.replace("/platform");

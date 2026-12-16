@@ -1,3 +1,5 @@
+import type { components } from "./api-schema";
+
 // One small client for the FastAPI backend. It is the only place that knows about the cookie
 // session and the CSRF header; pages never build their own requests.
 
@@ -141,3 +143,8 @@ export type Company = {
 
 export const bytes = (n: number) =>
   n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+
+// Request bodies come from the backend's OpenAPI schema (`npm run gen:api`), so a renamed or
+// removed field fails the type check. Responses are typed by hand above: the API does not yet
+// declare response models.
+export type Body<K extends keyof components["schemas"]> = components["schemas"][K];

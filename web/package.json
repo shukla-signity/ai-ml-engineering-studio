@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "test": "vitest run",
-    "e2e": "playwright test"
+    "e2e": "playwright test",
+    "gen:api": "(cd .. && python scripts/export_openapi.py) && openapi-typescript openapi.json -o src/lib/api-schema.ts"
   },
   "dependencies": {
     "@tanstack/react-query": "^5.108.7",
@@ -31,6 +32,7 @@
     "eslint": "^10",
     "eslint-config-next": "16.5.1",
     "jsdom": "^29.1.1",
+    "openapi-typescript": "^7.13.0",
     "tailwindcss": "4.3.3",
     "typescript": "^5",
     "vitest": "^5.1.2"
