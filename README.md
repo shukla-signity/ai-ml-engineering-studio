@@ -22,12 +22,12 @@ pytest
 ## Run the demo
 
 ```bash
-pip install -e ".[dev,ui]"
+pip install -e ".[dev]"
 docker compose up -d --wait                                   # Postgres
 python -m studio.admin create-tenant acme --email you@example.com   # migrates, prints your API key once
 uvicorn studio.api.main:create_app --factory --port 8000      # API, docs at /docs
 python -m studio.worker                                       # worker (run several if you like)
-streamlit run src/studio/ui/app.py                            # UI on :8501 (paste the API key in the sidebar)
+(cd web && npm ci && API_URL=http://localhost:8000 npm run dev)    # web app on :3000, see web/README.md
 ```
 
 Every endpoint except `/health` needs `Authorization: Bearer <api key>`. The key decides
@@ -99,22 +99,29 @@ error from the actuals, and keeps `GET /models/{ref}/alerts` up to date. Drift f
 `retrain-check`; an alert never retrains or promotes anything. Details and limits:
 `docs/decisions/0012-uncertainty-explanations-monitoring.md`.
 
-## The dashboard
+## The web app
 
-The Streamlit app has one page per question a business owner asks. It only talks to the API
-(never the database), so it shows exactly what the API enforces: your role, your tenant.
+`web/` is a Next.js app with one screen per question a business owner asks. It only talks to
+the API (never the database), so it shows exactly what the API enforces: your role, your tenant.
 
-| Page | Answers |
+| Screen | Answers |
 |---|---|
-| Dataset analysis | Is this data good enough, and what will the platform do about the problems? |
-| Experiments | Which algorithms were tried, how did each score on unseen data, and did the winner pass the promotion checks? |
-| Model performance | How much better than a trivial guess? Did it memorise? How far to trust its probabilities or ranges? Where is it weak? Is live data drifting? |
-| Model management | Which version serves? Promote, roll back (admins), retrain check, alerts, history. |
-| Predictions | One case or a CSV, with chances or a range, what drove the answer, and a way to report what really happened. |
+| Datasets, quality report | Is this data good enough, and what will the platform do about the problems? |
+| Describe your goal | Say in words what to predict; check what was understood; confirm before anything trains. |
+| Train | Pick a column and kind of answer, watch progress. |
+| Model: Performance | How much better than a trivial guess? Did it memorise? How far to trust its probabilities or ranges? Where is it weak? |
+| Model: Experiments | Which algorithms were tried, how each scored on unseen data, did the winner pass the promotion checks? |
+| Model: Versions | Which version serves? Promote, roll back (admins), retrain check, history. |
+| Model: Monitoring, Monitoring | Is live data drifting? Open alerts across all models. |
+| Predict | One case or a CSV, with chances or a range, what drove the answer, and a way to report what really happened. |
+| Settings | People and invites, API keys, AI provider, password. |
+| Platform owner console | Companies, counts-only usage, platform AI provider, audit log. |
 
 Text that comes from your data or the AI is always shown as plain text. Members can look at
 everything but cannot promote, roll back or acknowledge alerts. Nothing is retrained or
-replaced automatically. Design notes: `docs/decisions/0013-dashboard.md`.
+replaced automatically. Tests: `cd web && npm test` (Vitest) and `npm run e2e` (Playwright
+against a throwaway stack, see `web/e2e/stack.sh`). Design notes:
+`docs/decisions/0013-dashboard.md`, `docs/superpowers/specs/`.
 
 ## How jobs work
 
@@ -137,7 +144,8 @@ Details: `docs/decisions/0003-storage-and-datasets.md`.
 
 ## Layout
 
-- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `monitoring.py`, `ml`, `llm`, `intent`, `ui`; `signer` and `inference` come later)
+- `src/studio/` application code (`api`, `worker`, `storage`, `quality`, `datasets.py`, `append.py`, `versions.py`, `monitoring.py`, `ml`, `llm`, `intent`; `signer` and `inference` come later)
+- `web/` the Next.js web app (company dashboard and platform owner console), with Vitest and Playwright tests
 - `tests/` automated tests
 - `spikes/` throwaway experiments that validated the architecture
 - `docs/` reports and decision log

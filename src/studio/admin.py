@@ -1,5 +1,6 @@
 """Operator CLI. Creating a tenant is an operator action, not an API call.
 
+    python -m studio.admin migrate                # bring the database up to date (compose runs it)
     python -m studio.admin create-tenant acme --email owner@acme.com [--name "Acme Ltd"]
     python -m studio.admin set-limits acme --max-concurrent 4 --max-queued 100
     python -m studio.admin password-link owner@acme.com   # set-password link, for a locked-out user
@@ -89,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     pl.add_argument("email")
 
+    sub.add_parser("migrate", help="apply database migrations and exit")
+
     cpa = sub.add_parser(
         "create-platform-admin",
         help="print a one-time link that sets up (or resets) a platform owner's sign-in",
@@ -142,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
             _, token = logins.password_link_for(args.email)
             print(f"set-password link for {args.email} (valid {settings.invite_days:g} days):")
             print(f"  {logins.link(token)}")
+        elif args.cmd == "migrate":
+            print("database is up to date")
         elif args.cmd == "create-platform-admin":
             logins = LoginRepo(settings.database_url, settings)
             llm = LLMConfigManager(settings.database_url, settings)

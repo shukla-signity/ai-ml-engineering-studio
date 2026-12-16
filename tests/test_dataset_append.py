@@ -236,3 +236,18 @@ def test_two_appends_to_the_same_dataset_cannot_fork_its_history(client):
     assert second.status_code == 409 and "newest version" in second.json()["detail"]
     chain = client.get(f"/datasets/{first.json()['dataset_id']}/lineage").json()["versions"]
     assert [v["version"] for v in chain] == [2, 1]
+
+
+def test_the_dataset_list_is_newest_first_and_marks_which_can_still_be_appended_to(
+    client, stranger
+):
+    first = upload(client, pd.DataFrame({"a": [1, 2], "b": ["x", "y"]}))["dataset_id"]
+    more = pd.DataFrame({"a": [3], "b": ["z"]})
+    child = client.post(f"/datasets/{first}/append", files=csv(more)).json()["dataset_id"]
+    rows = client.get("/datasets").json()["datasets"]
+    assert [r["dataset_id"] for r in rows] == [child, first]
+    by_id = {r["dataset_id"]: r for r in rows}
+    assert (by_id[first]["is_newest"], by_id[child]["is_newest"]) == (False, True)
+    assert (by_id[child]["version"], by_id[child]["parent_id"]) == (2, first)
+    assert (by_id[child]["rows"], by_id[child]["columns"]) == (3, 2)
+    assert stranger.get("/datasets").json() == {"datasets": []}

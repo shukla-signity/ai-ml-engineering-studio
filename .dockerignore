@@ -1,0 +1,7 @@
+.git
+.venv
+web
+storage_data
+**/__pycache__
+.env
+spikes

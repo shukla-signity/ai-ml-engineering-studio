@@ -28,5 +28,63 @@ services:
       postgres:
         condition: service_healthy
 
+  # --- the application (docker compose --profile app up --build) -------------------------
+  migrate:
+    profiles: ["app"]
+    build: .
+    command: ["python", "-m", "studio.admin", "migrate"]
+    environment: &app_env
+      STUDIO_DATABASE_URL: postgresql://${POSTGRES_USER:-studio}:${POSTGRES_PASSWORD:-studio}@postgres:5432/${POSTGRES_DB:-studio}
+      STUDIO_STORAGE_DIR: /data
+      STUDIO_SECRETS_KEY: ${STUDIO_SECRETS_KEY:-}
+      STUDIO_COOKIE_SECURE: ${STUDIO_COOKIE_SECURE:-true}
+      STUDIO_PUBLIC_URL: ${STUDIO_PUBLIC_URL:-http://localhost:8080}
+      STUDIO_TRUST_FORWARDED_FOR: "true"  # Caddy is in front
+    volumes:
+      - appdata:/data
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    profiles: ["app"]
+    build: .
+    environment: *app_env
+    volumes:
+      - appdata:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    profiles: ["app"]
+    build: .
+    command: ["python", "-m", "studio.worker"]
+    environment: *app_env
+    volumes:
+      - appdata:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+    profiles: ["app"]
+    build: ./web
+    depends_on:
+      - api
+
+  caddy:
+    profiles: ["app"]
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:${STUDIO_HTTP_PORT:-8080}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - api
+      - web
+
 volumes:
+  appdata:
   pgdata:

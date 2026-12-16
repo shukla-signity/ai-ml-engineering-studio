@@ -264,6 +264,19 @@ class DatasetRepo:
                 (validate_tenant_id(tenant_id), check_id(dataset_id)),
             ).fetchone()
 
+    def recent(self, tenant_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        """The tenant's datasets, newest first. Summaries only: no profile columns."""
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT d.id, d.name, d.row_count, d.version, d.parent_id, d.created_at, "
+                "jsonb_array_length(d.profile->'columns') AS n_columns, "
+                "NOT EXISTS (SELECT 1 FROM datasets c WHERE c.tenant_id = d.tenant_id "
+                "AND c.parent_id = d.id) AS is_newest "
+                "FROM datasets d WHERE d.tenant_id = %s ORDER BY d.created_at DESC, d.id "
+                "LIMIT %s",
+                (validate_tenant_id(tenant_id), max(1, min(limit, 500))),
+            ).fetchall()
+
     def lineage(self, tenant_id: str, dataset_id: str) -> list[dict[str, Any]]:
         """The dataset and everything it grew from, newest first (each row: id, version,
         parent_id, row_count, created_at). Tenant-scoped like get()."""

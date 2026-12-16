@@ -905,6 +905,25 @@ def create_app(
 
     # ---- datasets -------------------------------------------------------
 
+    @app.get("/datasets")
+    def list_datasets(limit: int = 200, tenant: str = Depends(get_tenant)):
+        """Newest first. ``is_newest`` is false for a dataset that has been appended to."""
+        return {
+            "datasets": [
+                {
+                    "dataset_id": d["id"],
+                    "name": d["name"],
+                    "rows": d["row_count"],
+                    "columns": d["n_columns"],
+                    "version": d["version"],
+                    "parent_id": d["parent_id"],
+                    "is_newest": d["is_newest"],
+                    "created_at": d["created_at"].isoformat(),
+                }
+                for d in datasets.recent(tenant, limit)
+            ]
+        }
+
     @app.post("/datasets", status_code=201)
     def upload_dataset(file: UploadFile, tenant: str = Depends(get_tenant)):
         data = file.file.read(MAX_UPLOAD_BYTES + 1)
@@ -1797,8 +1816,11 @@ def create_app(
     # Keys are write-only: no response ever contains one, only the last four characters.
 
     @app.get("/llm/providers")
-    def llm_providers(_: Principal = Depends(current_principal)):
+    def llm_providers(who: Principal = Depends(current_principal)):
         return {
+            # "available", "blocked" (the platform owner turned it off for this workspace) or
+            # "none": lets Settings tell "turned off" from "not configured".
+            "platform_ai": llm.platform_state(who.tenant_id if who else None),
             "providers": [
                 {
                     "id": p.id,
