@@ -23,3 +23,11 @@ npm test          # Vitest: helpers and components
 npm run e2e       # Playwright against a throwaway stack (see e2e/stack.sh); needs the dev
                   # Postgres up, the Python venv, and `npx playwright install chromium`
 ```
+
+## Generated request types
+
+`openapi.json` is the API's OpenAPI schema and `src/lib/api-schema.ts` is generated from it, so
+request bodies (`Body<"LoginRequest">` in `src/lib/api.ts`) fail the type check when the API
+changes. After changing an endpoint, run `npm run gen:api` (needs the Python venv) and commit
+both files. `tests/test_openapi_snapshot.py` fails if they are stale. Responses are still typed
+by hand in `src/lib/api.ts`, because the API does not declare response models yet.
