@@ -50,6 +50,12 @@ test("a company owner sets a password, uploads data, trains, and predicts", asyn
   await page.getByLabel(/^kind/).fill("b");
   await page.getByRole("button", { name: "Predict", exact: true }).click();
   await expect(page.getByText(/Predicted price/i)).toBeVisible({ timeout: 30_000 });
+
+  // The account page shows who is signed in and offers a password change.
+  await page.getByRole("link", { name: "Account" }).click();
+  await expect(page.getByRole("heading", { name: "Your account" })).toBeVisible();
+  await expect(page.locator("dd", { hasText: "owner@e2e.test" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Change password" })).toBeVisible();
 });
 
 test("a member sees no admin controls", async ({ page, browser }) => {
@@ -76,7 +82,7 @@ test("a member sees no admin controls", async ({ page, browser }) => {
     await m.getByRole("button", { name: "Sign in" }).click();
   }
   await m.getByRole("link", { name: "Settings" }).click();
-  await expect(m.getByRole("heading", { name: "Change password" })).toBeVisible();
+  await expect(m.getByRole("heading", { name: "API keys" })).toBeVisible();
   await expect(m.getByText("People")).toHaveCount(0);
   await expect(m.getByText(/only an owner or admin can change/i)).toBeVisible();
   // And the server says no even if the page is bypassed.

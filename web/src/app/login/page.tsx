@@ -6,7 +6,7 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { AuthCard } from "@/components/Shell";
 import { Button, Field, Input, Notice } from "@/components/ui";
-import { api, ApiError, Me, setCsrf } from "@/lib/api";
+import { api, ApiError, Me, setCsrf, Body } from "@/lib/api";
 
 export default function Login() {
   const router = useRouter();
@@ -21,7 +21,7 @@ export default function Login() {
     setBusy(true);
     setError(null);
     try {
-      const me = await api<Me>("/auth/login", { json: { email, password } });
+      const me = await api<Me>("/auth/login", { json: { email, password } satisfies Body<"LoginRequest"> });
       setCsrf(me.csrf_token ?? null);
       qc.clear();
       router.replace("/app");

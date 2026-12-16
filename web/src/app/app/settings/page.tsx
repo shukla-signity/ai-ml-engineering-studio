@@ -18,25 +18,8 @@ export default function SettingsPage() {
         <AiProvider admin={isAdmin} />
         {isAdmin && <People />}
         <ApiKeys />
-        <Password />
       </div>
     </>
-  );
-}
-
-function Password() {
-  const [f, setF] = useState({ current_password: "", new_password: "" });
-  const m = useMutation({ mutationFn: () => api("/auth/password", { json: f }), onSuccess: () => setF({ current_password: "", new_password: "" }) });
-  return (
-    <Card title="Change password">
-      <form className="max-w-sm space-y-4" onSubmit={(e) => { e.preventDefault(); m.mutate(); }}>
-        {m.isError && <Notice>{(m.error as ApiError).message}</Notice>}
-        {m.isSuccess && <Notice tone="ok">Password changed. Your other sessions were signed out.</Notice>}
-        <Field label="Current password"><Input type="password" autoComplete="current-password" required value={f.current_password} onChange={(e) => setF({ ...f, current_password: e.target.value })} /></Field>
-        <Field label="New password" hint="At least 12 characters."><Input type="password" autoComplete="new-password" required minLength={12} value={f.new_password} onChange={(e) => setF({ ...f, new_password: e.target.value })} /></Field>
-        <Button type="submit" busy={m.isPending}>Change password</Button>
-      </form>
-    </Card>
   );
 }
 
