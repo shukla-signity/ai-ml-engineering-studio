@@ -14,7 +14,7 @@ const nav = [
 export default function PlatformLayout({ children }: { children: React.ReactNode }) {
   const path = usePathname();
   const bare = path.startsWith("/platform/login") || path.startsWith("/platform/setup");
-  const me = usePlatformMe();
+  const me = usePlatformMe(!bare);
   const signOut = useSignOut(true);
   if (bare) return <>{children}</>;
   if (!me.data) return <FullPageSpinner />;

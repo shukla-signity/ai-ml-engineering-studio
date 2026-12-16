@@ -1,6 +1,6 @@
 "use client";
 
-import { Boxes, Database, LayoutDashboard, Settings, Sparkles, Target } from "lucide-react";
+import { Bell, Boxes, Database, LayoutDashboard, MessageSquareText, Settings, Sparkles, Target } from "lucide-react";
 import Shell, { FullPageSpinner } from "@/components/Shell";
 import { Notice } from "@/components/ui";
 import { useMe, useSignOut } from "@/lib/session";
@@ -8,9 +8,11 @@ import { useMe, useSignOut } from "@/lib/session";
 const nav = [
   { href: "/app", label: "Overview", icon: <LayoutDashboard className="h-4 w-4" />, exact: true },
   { href: "/app/datasets", label: "Datasets", icon: <Database className="h-4 w-4" /> },
+  { href: "/app/goal", label: "Describe your goal", icon: <MessageSquareText className="h-4 w-4" /> },
   { href: "/app/train", label: "Train", icon: <Target className="h-4 w-4" /> },
   { href: "/app/models", label: "Models", icon: <Boxes className="h-4 w-4" /> },
   { href: "/app/predict", label: "Predict", icon: <Sparkles className="h-4 w-4" /> },
+  { href: "/app/monitoring", label: "Monitoring", icon: <Bell className="h-4 w-4" /> },
   { href: "/app/settings", label: "Settings", icon: <Settings className="h-4 w-4" /> },
 ];
 

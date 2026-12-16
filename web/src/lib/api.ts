@@ -87,6 +87,19 @@ export type ModelSummary = {
   candidates: number;
   updated_at: string;
 };
+export type ModelVersion = {
+  model_name: string;
+  version: number;
+  model_id: string;
+  task_type: string;
+  target: string;
+  primary_metric: string;
+  metrics: Record<string, number> | null;
+  comparison: { note?: string; reason?: string } | null;
+  gate_passed: boolean;
+  status: "production" | "candidate" | "archived" | "rejected";
+  created_at: string;
+};
 export type Job = {
   job_id: number;
   task: string;

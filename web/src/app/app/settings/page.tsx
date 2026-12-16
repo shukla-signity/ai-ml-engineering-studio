@@ -5,6 +5,8 @@ import { useState } from "react";
 import { Badge, Button, Card, Field, Input, Notice, PageHeader, Select, Spinner, Table, Td } from "@/components/ui";
 import { api, ApiError, InviteRow, UserRow } from "@/lib/api";
 import { useMe } from "@/lib/session";
+import AiProvider from "./AiProvider";
+import ApiKeys from "./ApiKeys";
 
 export default function SettingsPage() {
   const me = useMe();
@@ -13,8 +15,10 @@ export default function SettingsPage() {
     <>
       <PageHeader title="Settings" />
       <div className="space-y-6">
-        <Password />
+        <AiProvider admin={isAdmin} />
         {isAdmin && <People />}
+        <ApiKeys />
+        <Password />
       </div>
     </>
   );

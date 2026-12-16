@@ -1,5 +1,6 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "next/navigation";
 import { use, useState } from "react";
 import { AuthCard } from "@/components/Shell";
@@ -12,6 +13,7 @@ type Done = PlatformMe & { recovery_codes: string[] };
 export default function Setup({ params }: { params: Promise<{ token: string }> }) {
   const { token } = use(params);
   const router = useRouter();
+  const qc = useQueryClient();
   const [password, setPassword] = useState("");
   const [code, setCode] = useState("");
   const [start, setStart] = useState<Start | null>(null);
@@ -49,6 +51,7 @@ export default function Setup({ params }: { params: Promise<{ token: string }> }
             run(async () => {
               const done = await api<Done>("/platform/auth/setup/confirm", { json: { token, code } });
               setCsrf(done.csrf_token);
+              qc.clear(); // the signed-out answer cached on this page must not outlive the sign-in
               setCodes(done.recovery_codes);
             });
           }}

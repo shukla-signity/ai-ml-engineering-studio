@@ -16,5 +16,10 @@ npm run lint && npx tsc --noEmit && npm run build
 `/api` to the API, so the app is served on one origin: `docker compose --profile app up --build`
 and open http://localhost:8080 (set `STUDIO_COOKIE_SECURE=false` in `.env` for plain http).
 
-Not built yet: model detail pages with charts, monitoring and alerts screens, the intent
-(describe-your-goal) flow, API keys UI, Playwright tests, and removal of the Streamlit UI.
+## Tests
+
+```bash
+npm test          # Vitest: helpers and components
+npm run e2e       # Playwright against a throwaway stack (see e2e/stack.sh); needs the dev
+                  # Postgres up, the Python venv, and `npx playwright install chromium`
+```

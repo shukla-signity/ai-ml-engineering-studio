@@ -1816,8 +1816,11 @@ def create_app(
     # Keys are write-only: no response ever contains one, only the last four characters.
 
     @app.get("/llm/providers")
-    def llm_providers(_: Principal = Depends(current_principal)):
+    def llm_providers(who: Principal = Depends(current_principal)):
         return {
+            # "available", "blocked" (the platform owner turned it off for this workspace) or
+            # "none": lets Settings tell "turned off" from "not configured".
+            "platform_ai": llm.platform_state(who.tenant_id if who else None),
             "providers": [
                 {
                     "id": p.id,

@@ -28,7 +28,8 @@ export function useMe(required = true) {
   return q;
 }
 
-export function usePlatformMe() {
+/** `redirect` is off on the login and first-time setup pages, which are meant to be seen signed out. */
+export function usePlatformMe(redirect = true) {
   const router = useRouter();
   const q = useQuery({
     queryKey: ["platform-me"],
@@ -45,8 +46,8 @@ export function usePlatformMe() {
     staleTime: 60_000,
   });
   useEffect(() => {
-    if (q.isSuccess && q.data === null) router.replace("/platform/login");
-  }, [q.isSuccess, q.data, router]);
+    if (redirect && q.isSuccess && q.data === null) router.replace("/platform/login");
+  }, [redirect, q.isSuccess, q.data, router]);
   return q;
 }
 

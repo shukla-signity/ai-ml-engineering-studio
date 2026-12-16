@@ -1,6 +1,7 @@
 "use client";
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import Link from "next/link";
 import { useRef, useState } from "react";
 import { Badge, Button, Card, Empty, Notice, PageHeader, Spinner, Table, Td } from "@/components/ui";
 import { api, ApiError, Dataset } from "@/lib/api";
@@ -58,7 +59,8 @@ export default function Datasets() {
                 <Td>{d.rows.toLocaleString()}</Td>
                 <Td>{d.columns}</Td>
                 <Td className="text-muted">{new Date(d.created_at).toLocaleString()}</Td>
-                <Td className="text-right">
+                <Td className="space-x-2 text-right">
+                  <Link href={`/app/datasets/${d.dataset_id}`} className="text-sm text-brand">Quality report</Link>
                   {d.is_newest && <Button variant="ghost" onClick={() => pick(d.dataset_id)}>Add rows</Button>}
                 </Td>
               </tr>

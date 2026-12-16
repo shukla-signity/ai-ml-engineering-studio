@@ -14,6 +14,7 @@ export default function Train() {
   const [target, setTarget] = useState("");
   const [task, setTask] = useState("regression");
   const [jobId, setJobId] = useState<number | null>(null);
+  const [modelName, setModelName] = useState("");
   const detail = useQuery({
     queryKey: ["dataset", dataset],
     queryFn: () => api<DatasetDetail>(`/datasets/${dataset}`),
@@ -26,8 +27,8 @@ export default function Train() {
     refetchInterval: (q) => (q.state.data && ["done", "failed", "cancelled"].includes(q.state.data.status) ? false : 1500),
   });
   const start = useMutation({
-    mutationFn: () => api<{ job_id: number }>("/models/train", { json: { dataset_id: dataset, target, task } }),
-    onSuccess: (r) => setJobId(r.job_id),
+    mutationFn: () => api<{ job_id: number; model_name: string }>("/models/train", { json: { dataset_id: dataset, target, task } }),
+    onSuccess: (r) => { setJobId(r.job_id); setModelName(r.model_name); },
   });
   const newest = (list.data?.datasets ?? []).filter((d) => d.is_newest);
   return (
@@ -78,7 +79,7 @@ export default function Train() {
                 <div className="h-full bg-brand transition-all" style={{ width: `${job.data.progress}%` }} />
               </div>
               {job.data.error && <Notice>{job.data.error}</Notice>}
-              {job.data.status === "done" && <Link href="/app/models" className="text-sm text-brand">See the model →</Link>}
+              {job.data.status === "done" && <Link href={`/app/models/${encodeURIComponent(modelName)}`} className="text-sm text-brand">See how it did →</Link>}
             </div>
           )}
         </Card>
