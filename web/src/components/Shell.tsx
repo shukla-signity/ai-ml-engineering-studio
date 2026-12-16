@@ -29,7 +29,7 @@ export default function Shell({
     <div className="flex min-h-screen">
       <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col border-r border-line bg-surface md:flex">
         <div className="px-5 py-5 text-sm font-semibold tracking-tight">{brand}</div>
-        <nav className="flex-1 space-y-1 px-3" aria-label="Main">
+        <nav className="min-h-0 flex-1 space-y-1 overflow-y-auto px-3" aria-label="Main">
           {nav.map((n) => {
             const active = n.exact ? path === n.href : path.startsWith(n.href);
             return (
@@ -56,6 +56,36 @@ export default function Shell({
         </div>
       </aside>
       <main className="min-w-0 flex-1">
+        <header className="sticky top-0 z-10 border-b border-line bg-surface md:hidden">
+          <div className="flex items-center justify-between gap-3 px-4 py-3">
+            <div className="min-w-0">
+              <div className="text-sm font-semibold tracking-tight">{brand}</div>
+              <div className="truncate text-xs text-muted" title={who}>{who}</div>
+            </div>
+            <button onClick={onSignOut} className="flex shrink-0 items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-sm text-muted hover:bg-bg hover:text-ink">
+              <LogOut className="h-4 w-4" /> Sign out
+            </button>
+          </div>
+          <nav className="flex gap-1 overflow-x-auto px-3 pb-2" aria-label="Main (mobile)">
+            {nav.map((n) => {
+              const active = n.exact ? path === n.href : path.startsWith(n.href);
+              return (
+                <Link
+                  key={n.href}
+                  href={n.href}
+                  aria-current={active ? "page" : undefined}
+                  className={clsx(
+                    "flex shrink-0 items-center gap-2 rounded-lg px-3 py-1.5 text-sm",
+                    active ? "bg-brand/10 font-medium text-brand" : "text-muted hover:bg-bg hover:text-ink",
+                  )}
+                >
+                  {n.icon}
+                  {n.label}
+                </Link>
+              );
+            })}
+          </nav>
+        </header>
         {banner}
         <div className="mx-auto max-w-6xl px-6 py-8">{children}</div>
       </main>
