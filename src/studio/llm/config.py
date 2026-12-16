@@ -123,6 +123,10 @@ def hint(api_key: str) -> str:
     return api_key[-4:] if api_key else ""
 
 
+def _iso(value) -> str | None:
+    return value.isoformat() if value else None
+
+
 class LLMConfigManager:
     def __init__(
         self,
@@ -520,7 +524,7 @@ class LLMConfigManager:
                 "fallbacks": len(r["fallbacks"]),
                 "updated_at": r["updated_at"].isoformat(),
             }
-        platform = self._platform_target()
+        platform = self._platform_target(tenant_id)
         for feature in FEATURES:
             if out[feature] is None and platform is not None:
                 out[feature] = {
@@ -535,16 +539,82 @@ class LLMConfigManager:
 
     # ---- used at run time by LLMService ------------------------------------------
 
-    def _platform_target(self) -> Target | None:
+    # ---- the platform's own provider (set by the platform owner) --------------------------
+
+    PLATFORM_SCOPE = ("_platform", "platform")  # what the stored key is bound to (AES-GCM data)
+
+    def platform_row(self) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            return conn.execute("SELECT * FROM platform_llm_config WHERE id = 1").fetchone()
+
+    def _platform_settings(self) -> tuple[str, str, str] | None:
+        """(provider, model, key) of the platform default, or None when there is none. A
+        configuration saved by the owner (and switched on) wins over the environment, which
+        remains a fallback for deployments that are set up headlessly."""
+        row = self.platform_row()
+        if row is not None:
+            if not row["enabled"]:
+                return None
+            key = ""
+            if row["ciphertext"] is not None:
+                key = self.box().decrypt(
+                    row["ciphertext"], row["nonce"], row["key_version"], *self.PLATFORM_SCOPE
+                )
+            return row["provider"], row["model"], key
         s = self.settings
         if not (s.llm_platform_default_enabled and s.llm_platform_default_model):
             return None
-        provider = PROVIDERS.get(s.llm_platform_default_provider)
-        if provider is None:
+        return (
+            s.llm_platform_default_provider,
+            s.llm_platform_default_model,
+            s.llm_platform_default_api_key.get_secret_value(),
+        )
+
+    def platform_state(self, tenant_id: str) -> str:
+        """ "blocked" (the owner turned the platform provider off for this workspace),
+        "available" or "none" (nothing configured)."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT platform_ai_allowed FROM tenants WHERE id = %s", (tenant_id,)
+            ).fetchone()
+        if row is not None and not row["platform_ai_allowed"]:
+            return "blocked"
+        try:
+            return "available" if self._platform_target(tenant_id) else "none"
+        except SecretsError:
+            return "none"
+
+    def _platform_target(self, tenant_id: str) -> Target | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT platform_ai_allowed FROM tenants WHERE id = %s", (tenant_id,)
+            ).fetchone()
+        if row is not None and not row["platform_ai_allowed"]:
             return None
-        if provider.needs_key and not s.llm_platform_default_api_key.get_secret_value():
+        try:
+            cfg = self._platform_settings()
+        except SecretsError:
             return None
-        return Target(provider.id, s.llm_platform_default_model, None, "platform")
+        if cfg is None:
+            return None
+        provider = PROVIDERS.get(cfg[0])
+        if provider is None or (provider.needs_key and not cfg[2]):
+            return None
+        return Target(provider.id, cfg[1], None, "platform")
+
+    def record_usage(self, tenant_id: str, source: str) -> None:
+        """Count one AI call per tenant, day and source (platform key or the tenant's own).
+        Counts only: no prompt or answer is kept. A failure here never fails the call."""
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO llm_usage (tenant_id, day, source, calls) "
+                    "VALUES (%s, current_date, %s, 1) ON CONFLICT (tenant_id, day, source) "
+                    "DO UPDATE SET calls = llm_usage.calls + 1",
+                    (tenant_id, source),
+                )
+        except psycopg.Error:
+            pass
 
     def resolve(self, tenant_id: str, feature: str) -> list[Target]:
         """The ordered providers to try. Raises LLMNotConfigured / LLMCredentialInvalid when
@@ -558,8 +628,13 @@ class LLMConfigManager:
                 (validate_tenant_id(tenant_id), feature),
             ).fetchone()
             if active is None:
-                platform = self._platform_target()
+                platform = self._platform_target(tenant_id)
                 if platform is None:
+                    if self.platform_state(tenant_id) == "blocked":
+                        raise LLMNotConfigured(
+                            "the platform's AI provider is turned off for your workspace; "
+                            "add your own AI provider key in Settings"
+                        )
                     raise LLMNotConfigured("no AI provider is configured for this workspace")
                 return [platform]
             if active["status"] != "active":
@@ -575,11 +650,100 @@ class LLMConfigManager:
         return chain
 
     def client_for(self, tenant_id: str, target: Target) -> LLMClient:
-        if target.credential_id is None:  # the operator's platform default
+        if target.credential_id is None:  # the platform's provider
             provider = get_provider(target.provider, ollama_url=self.settings.ollama_url)
-            key = self.settings.llm_platform_default_api_key.get_secret_value()
-            return build_client(provider, key, self.transport)
+            cfg = self._platform_settings()
+            return build_client(provider, cfg[2] if cfg else "", self.transport)
         return self._client(self._row(tenant_id, target.credential_id))
+
+    # ---- platform owner: the platform provider ---------------------------------------------
+
+    def platform_view(self) -> dict[str, Any]:
+        row = self.platform_row()
+        env = self.settings
+        view: dict[str, Any] = {
+            "configured": row is not None,
+            "source": "console" if row else ("environment" if env.llm_platform_default_enabled
+                                              and env.llm_platform_default_model else None),
+            "secrets_ready": self.secrets_ready,
+        }  # fmt: skip
+        if row:
+            view |= {
+                "provider": row["provider"],
+                "model": row["model"],
+                "key_hint": row["key_hint"],
+                "enabled": row["enabled"],
+                "last_test_ok": row["last_test_ok"],
+                "last_tested_at": _iso(row["last_tested_at"]),
+                "updated_by": row["updated_by"],
+                "updated_at": row["updated_at"].isoformat(),
+            }  # fmt: skip
+        return view
+
+    def set_platform_config(
+        self, actor_email: str, provider: str, model: str, api_key: str | None
+    ) -> dict[str, Any]:
+        """Save the platform provider. It is switched off and untested until the owner runs
+        the test and then turns it on, so a typo can't start sending schema information to a
+        provider nobody checked. Leaving the key out keeps the saved key (same provider only)."""
+        spec = PROVIDERS.get(provider)
+        if spec is None:
+            raise ConfigError(f"unknown provider; choose one of {sorted(PROVIDERS)}")
+        model = check_model(model)
+        box = self.box()
+        old = self.platform_row()
+        if spec.needs_key:
+            if api_key:
+                sealed, hint_ = (
+                    box.encrypt(check_key(api_key), *self.PLATFORM_SCOPE),
+                    hint(api_key.strip()),
+                )
+            elif old and old["provider"] == provider and old["ciphertext"] is not None:
+                sealed = (old["ciphertext"], old["nonce"], old["key_version"])
+                hint_ = old["key_hint"]
+            else:
+                raise ConfigError("this provider needs an API key")
+        else:
+            sealed, hint_ = (None, None, None), ""
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO platform_llm_config (id, provider, model, ciphertext, nonce, "
+                "key_version, key_hint, enabled, last_test_ok, last_tested_at, updated_by) "
+                "VALUES (1, %s, %s, %s, %s, %s, %s, false, NULL, NULL, %s) "
+                "ON CONFLICT (id) DO UPDATE SET provider = EXCLUDED.provider, model = "
+                "EXCLUDED.model, ciphertext = EXCLUDED.ciphertext, nonce = EXCLUDED.nonce, "
+                "key_version = EXCLUDED.key_version, key_hint = EXCLUDED.key_hint, "
+                "enabled = false, last_test_ok = NULL, last_tested_at = NULL, "
+                "updated_at = now(), updated_by = EXCLUDED.updated_by",
+                (provider, model, *sealed, hint_, actor_email),
+            )
+        return self.platform_view()
+
+    def test_platform_config(self) -> ProbeResult:
+        row = self.platform_row()
+        if row is None:
+            raise ConfigError("save the platform provider first")
+        result = self._probe(
+            {**row, "tenant_id": self.PLATFORM_SCOPE[0], "id": self.PLATFORM_SCOPE[1]},
+            row["model"],
+        )
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE platform_llm_config SET last_test_ok = %s, last_tested_at = now() "
+                "WHERE id = 1",
+                (result.ok,),
+            )
+        return result
+
+    def set_platform_enabled(self, enabled: bool) -> dict[str, Any]:
+        row = self.platform_row()
+        if row is None:
+            raise ConfigError("save the platform provider first")
+        if enabled and not row["last_test_ok"]:
+            raise ConfigError("run the test and get a pass before turning this on")
+        with self._connect() as conn:
+            conn.execute("UPDATE platform_llm_config SET enabled = %s WHERE id = 1", (enabled,))
+        return self.platform_view()
 
     # ---- operator -----------------------------------------------------------------
 

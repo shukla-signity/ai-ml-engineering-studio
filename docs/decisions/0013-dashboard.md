@@ -1,6 +1,7 @@
 # 0013. Business dashboard
 
-Status: accepted (Phase 5F)
+Status: accepted (Phase 5F); the Streamlit UI was replaced by the Next.js web app in Phase 6D. The
+principles below (API only, plain text, honest wording) carried over unchanged.
 
 ## Decision
 Five more Streamlit pages (Dataset analysis, Experiments, Model performance, Model

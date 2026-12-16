@@ -1,0 +1,17 @@
+# One origin for everything: the browser, the API and the web app share it, so the session
+# cookie is same-site and no CORS is needed. For a real deployment replace :80 with your domain
+# and Caddy will get a certificate automatically (then keep STUDIO_COOKIE_SECURE unset/true).
+:80 {
+	encode zstd gzip
+	handle_path /api/* {
+		reverse_proxy api:8000
+	}
+	handle {
+		reverse_proxy web:3000
+	}
+	header {
+		X-Content-Type-Options nosniff
+		Referrer-Policy same-origin
+		X-Frame-Options DENY
+	}
+}

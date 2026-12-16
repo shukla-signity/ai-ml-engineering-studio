@@ -107,7 +107,7 @@ class Queue:
             """
             SELECT j.id, j.tenant_id, t.max_concurrent_jobs AS lim
             FROM jobs j JOIN tenants t ON t.id = j.tenant_id
-            WHERE j.status = 'todo'
+            WHERE j.status = 'todo' AND t.suspended_at IS NULL
               AND (t.max_concurrent_jobs IS NULL
                    OR (SELECT count(*) FROM jobs d
                        WHERE d.tenant_id = j.tenant_id AND d.status = 'doing')

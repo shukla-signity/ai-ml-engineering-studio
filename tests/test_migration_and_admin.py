@@ -171,3 +171,19 @@ def test_0004_adds_reports_to_a_database_that_already_has_datasets(legacy_db):
         assert conn.execute("SELECT count(*) FROM datasets").fetchone()[0] == 1
         assert conn.execute("SELECT to_regclass('dataset_reports')").fetchone()[0] is None
     command.upgrade(cfg, "head")
+
+
+def test_0011_refuses_to_run_while_one_email_is_used_in_two_tenants(legacy_db):
+    db.upgrade(legacy_db, "0010")
+    with psycopg.connect(legacy_db, autocommit=True) as conn:
+        for t in ("one", "two"):
+            conn.execute("INSERT INTO tenants (id, name) VALUES (%s, %s)", (t, t))
+            conn.execute(
+                "INSERT INTO users (id, tenant_id, email, role) VALUES (%s, %s, %s, 'owner')",
+                (("a" if t == "one" else "b") * 32, t, "Same@Example.com"),
+            )
+    with pytest.raises(RuntimeError, match="same@example.com in one, two"):
+        db.upgrade(legacy_db)
+    with psycopg.connect(legacy_db, autocommit=True) as conn:
+        conn.execute("DELETE FROM users WHERE tenant_id = 'two'")
+    db.upgrade(legacy_db)  # fixed by hand: now it goes through

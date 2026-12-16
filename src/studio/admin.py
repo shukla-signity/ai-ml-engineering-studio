@@ -1,8 +1,10 @@
-"""Operator CLI. Creating a tenant is an operator action, not an API call, so there is no
-platform-wide admin role for an attacker to steal.
+"""Operator CLI. Creating a tenant is an operator action, not an API call.
 
+    python -m studio.admin migrate                # bring the database up to date (compose runs it)
     python -m studio.admin create-tenant acme --email owner@acme.com [--name "Acme Ltd"]
     python -m studio.admin set-limits acme --max-concurrent 4 --max-queued 100
+    python -m studio.admin password-link owner@acme.com   # set-password link, for a locked-out user
+    python -m studio.admin create-platform-admin me@example.com   # link to set up the owner login
     python -m studio.admin new-secrets-key        # print a master key for STUDIO_SECRETS_KEY
     python -m studio.admin setup-secrets          # create that key in .env if there is none
     python -m studio.admin reencrypt-secrets      # after rotating that key (see ADR 0009)
@@ -25,6 +27,8 @@ from studio.auth import AuthError, AuthRepo
 from studio.config import get_settings
 from studio.llm.config import LLMConfigManager, SecretsNotConfigured
 from studio.llm.crypto import SecretsError, generate_master_key
+from studio.login import LoginRepo
+from studio.platform import PlatformRepo
 
 _KEY_LINE = re.compile(r"^\s*STUDIO_SECRETS_KEY\s*=\s*(.*?)\s*$")
 
@@ -80,6 +84,20 @@ def main(argv: list[str] | None = None) -> int:
     lim.add_argument("--max-concurrent", type=int)
     lim.add_argument("--max-queued", type=int)
 
+    pl = sub.add_parser(
+        "password-link",
+        help="print a one-time set-password link for an existing user (logged in their audit log)",
+    )
+    pl.add_argument("email")
+
+    sub.add_parser("migrate", help="apply database migrations and exit")
+
+    cpa = sub.add_parser(
+        "create-platform-admin",
+        help="print a one-time link that sets up (or resets) a platform owner's sign-in",
+    )
+    cpa.add_argument("email")
+
     sub.add_parser("new-secrets-key", help="print a new master key for encrypting AI provider keys")
     ss = sub.add_parser(
         "setup-secrets", help="create the master key for AI provider keys in .env if missing"
@@ -122,6 +140,23 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"created tenant '{args.tenant_id}' with owner {user['email']}")
             print(f"API key (shown once, store it safely):\n  {key.plaintext}")
+        elif args.cmd == "password-link":
+            logins = LoginRepo(settings.database_url, settings)
+            _, token = logins.password_link_for(args.email)
+            print(f"set-password link for {args.email} (valid {settings.invite_days:g} days):")
+            print(f"  {logins.link(token)}")
+        elif args.cmd == "migrate":
+            print("database is up to date")
+        elif args.cmd == "create-platform-admin":
+            logins = LoginRepo(settings.database_url, settings)
+            llm = LLMConfigManager(settings.database_url, settings)
+            platform = PlatformRepo(settings.database_url, settings, llm, logins)
+            _, token = platform.create_admin_link(args.email)
+            print(
+                f"setup link for platform owner {args.email} (valid {settings.invite_days:g} days):"
+            )
+            print(f"  {platform.setup_link(token)}")
+            print("Open it, choose a password and scan the code with an authenticator app.")
         elif args.cmd == "reencrypt-secrets":
             changed = LLMConfigManager(settings.database_url, settings).reencrypt_all()
             version = settings.secrets_key_version

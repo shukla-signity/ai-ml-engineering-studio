@@ -53,6 +53,7 @@ def test_the_whole_settings_flow_and_no_response_ever_holds_the_key(admin, route
     providers = ok(admin.get("/llm/providers"))
     assert {p["id"] for p in providers["providers"]} >= {"anthropic", "gemini", "ollama"}
     assert providers["encryption_ready"] is True
+    assert providers["platform_ai"] == "none"  # nothing configured by the operator
 
     created = ok(
         admin.post("/llm/credentials", json={"provider": "anthropic", "api_key": KEY}), 201
